@@ -1829,16 +1829,19 @@
         }
 
         // ===== 盘前（盘后）涨跌幅：只有美股有 =====
-        // 数据源用 Yahoo chart 的 meta：fulldayPrice 是含盘前盘后的最新价，收盘后 regularMarketPrice
-        // 就是上一收盘，两者相除即为盘前相对昨收的涨跌。Yahoo 自带的 fulldayChangePercent 在个别
-        // ADR（如台积电）会和价格互相矛盾，所以这里自己算。交易所不提供扩展时段数据的标的
-        // （hasPrePostMarketData 为 false）留空。单只一次请求、返回体只有一天一根 K，40 只美股一轮
-        // 也就 40 个小请求，靠下面的节流控制频率。
+        // 价格取 CNBC 的批量报价接口：一次请求拿回整池美股，带 ExtendedMktQuote 扩展时段价和精确到秒的
+        // 报价时间，CORS 开放、自身缓存只有 5 秒，所以可以做到 20 秒一轮。基准「上一收盘」用 Yahoo chart
+        // meta 的 regularMarketPrice（与表格里「涨跌」列的腾讯/Eastmoney 口径一致），按美东 16:00 换档。
+        // 百分比一律自己算：Yahoo 自带的 fulldayChangePercent 在个别 ADR 上和价格互相矛盾
+        // （台积电现价 337.68、昨收 341.43，它给 -0.72%，实际约 -1.10%）。
         const US_MARKETS = new Set(['105', '106', '107']);
-        const PRE_EXTENDED_TTL = 120000;   // 美东工作日 04:00–20:00：2 分钟一轮
-        const PRE_OFFHOURS_TTL = 600000;   // 其余时段（含 23 小时交易的隔夜段）：10 分钟一轮
-        const PRE_WEEKEND_TTL = 1800000;   // 周末：半小时一轮，没成交不必勤抓
-        let preMarketCache = {};           // secid -> { pct, price, prev, ts }
+        const CNBC_QUOTE_API = 'https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol';
+        const PRE_FAST_TTL = 20000;        // 美东 04:00–20:00 扩展时段：20 秒一轮（批量，一条请求）
+        const PRE_SLOW_TTL = 60000;        // 美东其余时段（23 小时交易的隔夜段）：1 分钟一轮
+        const PRE_WEEKEND_TTL = 1800000;   // 周末：半小时一轮
+        const PRE_BASE_RETRY = 600000;     // 基准收盘取失败时，10 分钟后再试
+        let preMarketCache = {};           // secid -> { pct, price, base, asOf, type, ts }
+        let preBaseCache = {};             // secid -> { base, key, ts }
         let preMarketFetching = false;
         let preMarketLastRound = 0;
 
@@ -1860,13 +1863,47 @@
             }
         }
 
+        function etDateStr() {
+            try {
+                const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
+                const get = t => ((parts.find(p => p.type === t) || {}).value || '');
+                return `${get('year')}-${get('month')}-${get('day')}`;
+            } catch (e) {
+                return new Date().toISOString().slice(0, 10);
+            }
+        }
+
         function preMarketTTL() {
             const now = usClockNow();
             if (!now.weekday) return PRE_WEEKEND_TTL;
-            return (now.minutes >= 240 && now.minutes <= 1200) ? PRE_EXTENDED_TTL : PRE_OFFHOURS_TTL;
+            // 正常时段（09:30–16:00 美东）这一列不显示，没必要 20 秒一抓，降到 1 分钟
+            if (now.minutes >= 570 && now.minutes < 960) return PRE_SLOW_TTL;
+            return (now.minutes >= 240 && now.minutes <= 1200) ? PRE_FAST_TTL : PRE_SLOW_TTL;
         }
 
-        async function fetchPreMarketOne(stock) {
+        // 渲染时每个美股单元格都要判断一次时段，这里缓存 30 秒，省掉 40 次时区格式化
+        let preClockStamp = 0, preClockVal = null;
+        function preUsClock() {
+            if (!preClockVal || Date.now() - preClockStamp > 30000) {
+                preClockVal = usClockNow(); preClockStamp = Date.now();
+            }
+            return preClockVal;
+        }
+
+        // 基准收盘的缓存键：美东 16:00 之后换当天的收盘，午夜之后再换前一交易日的收盘
+        function preBaseKey() {
+            const now = usClockNow();
+            return etDateStr() + (now.minutes >= 960 ? '-post' : '-pre');
+        }
+
+        const cnbcNum = (v) => {
+            if (typeof v === 'number') return v;
+            const n = parseFloat(String(v == null ? '' : v).replace(/[,%+\s]/g, ''));
+            return Number.isFinite(n) ? n : NaN;
+        };
+
+        // 单只走 Yahoo chart 只为拿「上一收盘」：盘中用 previousClose，收盘后 regularMarketPrice 就是它
+        async function fetchYahooClose(stock) {
             const symbol = toYahooSymbol(getSecid(stock.code));
             const target = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=1d&interval=1d&includePrePost=true`;
             const ctrl = new AbortController();
@@ -1876,23 +1913,127 @@
                 if (!res.ok) return null;
                 const json = await res.json();
                 const meta = json?.chart?.result?.[0]?.meta;
-                if (!meta || meta.hasPrePostMarketData === false) return null;
-                // fulldayPrice = 含盘前盘后的最新价；正常时段收盘后 regularMarketPrice 就是上一收盘。
-                // 正常时段之内两者相等，这时用 previousClose 作基准，算出来等于当日涨跌。
-                const fday = Number(meta.fulldayPrice);
+                if (!meta) return null;
                 const reg = Number(meta.regularMarketPrice);
-                if (!Number.isFinite(fday) || fday <= 0 || !Number.isFinite(reg) || reg <= 0) return null;
                 const prev = Number(meta.previousClose ?? meta.chartPreviousClose);
-                const inRegular = Math.abs(fday - reg) < Math.max(1e-4, reg * 1e-6);
-                const base = inRegular ? (Number.isFinite(prev) && prev > 0 ? prev : reg) : reg;
-                const pct = (fday / base - 1) * 100;
-                if (!Number.isFinite(pct)) return null;
-                return { pct: pct, price: fday, prev: base, ts: Date.now() };
+                const rmt = Number(meta.regularMarketTime);
+                const period = meta.currentTradingPeriod?.regular;
+                let regularOpen;
+                if (period && Number.isFinite(rmt) && Number(period.start) > 0 && Number(period.end) > 0) {
+                    regularOpen = rmt >= Number(period.start) && rmt <= Number(period.end);
+                } else {
+                    const m = usClockNow().minutes;
+                    regularOpen = m >= 570 && m < 960;   // 09:30–16:00 美东
+                }
+                if (regularOpen) return prev > 0 ? prev : (reg > 0 ? reg : null);
+                return reg > 0 ? reg : (prev > 0 ? prev : null);
             } catch (e) {
                 return null;
             } finally {
                 clearTimeout(timer);
             }
+        }
+
+        async function ensurePreBase(list) {
+            const key = preBaseKey();
+            const need = list.filter(stock => {
+                const hit = preBaseCache[getSecid(stock.code)];
+                if (!hit) return true;
+                if (hit.key !== key) return true;
+                return hit.base === null && Date.now() - hit.ts > PRE_BASE_RETRY;
+            });
+            if (!need.length) return;
+            let next = 0;
+            await Promise.all(Array.from({ length: Math.min(3, need.length) }, async () => {
+                while (next < need.length) {
+                    const stock = need[next++];
+                    const base = await fetchYahooClose(stock);
+                    preBaseCache[getSecid(stock.code)] = { base: base, key: key, ts: Date.now() };
+                }
+            }));
+        }
+
+        // CNBC 批量报价：一条请求拿回整池，返回 symbol -> { price, type, hhmm, cnbcBase }
+        async function fetchPreMarketBatch(list) {
+            const bySymbol = new Map();
+            list.forEach(stock => bySymbol.set(toYahooSymbol(getSecid(stock.code)), stock));
+            const url = CNBC_QUOTE_API + '?symbols=' + Array.from(bySymbol.keys()).map(encodeURIComponent).join('|')
+                + '&requestMethod=itv&noform=1&partnerId=2&fund=1&exthrs=1&output=json&events=1';
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 10000);
+            try {
+                const res = await fetch(url, { signal: ctrl.signal, cache: 'no-store' });
+                if (!res.ok) return null;
+                const json = await res.json();
+                const raw = json?.FormattedQuoteResult?.FormattedQuote;
+                const rows = Array.isArray(raw) ? raw : (raw ? [raw] : []);
+                if (!rows.length) return null;
+                const todayEt = etDateStr();
+                const out = new Map();
+                rows.forEach(row => {
+                    const symbol = String(row.symbol || '').toUpperCase();
+                    if (!bySymbol.has(symbol)) return;
+                    const ext = row.ExtendedMktQuote;
+                    if (!ext) return;
+                    const type = String(ext.type || '');
+                    // POST_MKT_PREV = 只有上一交易日的盘后价，说明今天还没开过盘前交易
+                    if (type === 'POST_MKT_PREV') {
+                        out.set(symbol, { note: '今天还没有盘前成交，CNBC 只有上一交易日的盘后价' });
+                        return;
+                    }
+                    if (type !== 'PRE_MKT' && type !== 'POST_MKT') return;
+                    const price = cnbcNum(ext.last);
+                    if (!(price > 0)) return;
+                    // 报价时间精确到秒并带时区，只认今天（美东）的，昨天遗留的盘后价不要
+                    const stamp = String(ext.last_time || '');
+                    const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})/.exec(stamp);
+                    if (m && m[1] !== todayEt) return;
+                    out.set(symbol, {
+                        price: price,
+                        type: type,
+                        hhmm: m ? `${m[2]}:${m[3]}` : String(ext.last_timedate || ''),
+                        cnbcBase: cnbcNum(row.previous_day_closing || row.last)
+                    });
+                });
+                return out;
+            } catch (e) {
+                return null;
+            } finally {
+                clearTimeout(timer);
+            }
+        }
+
+        // CNBC 不通时的退路：逐只 Yahoo，用扩展时段价对上一收盘
+        async function fetchPreMarketFallback(list) {
+            const fresh = new Map();
+            let next = 0;
+            await Promise.all(Array.from({ length: Math.min(3, list.length) }, async () => {
+                while (next < list.length) {
+                    const stock = list[next++];
+                    const secid = getSecid(stock.code);
+                    const symbol = toYahooSymbol(secid);
+                    const target = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=1d&interval=1d&includePrePost=true`;
+                    const ctrl = new AbortController();
+                    const timer = setTimeout(() => ctrl.abort(), 8000);
+                    try {
+                        const res = await fetch(`https://stock-proxy.dlezywj.workers.dev/?${encodeURIComponent(target)}`, { signal: ctrl.signal, cache: 'no-store' });
+                        if (!res.ok) continue;
+                        const json = await res.json();
+                        const meta = json?.chart?.result?.[0]?.meta;
+                        if (!meta || meta.hasPrePostMarketData === false) continue;
+                        const fday = Number(meta.fulldayPrice);
+                        const base = preBaseCache[secid]?.base;
+                        if (!(fday > 0) || !(base > 0)) continue;
+                        fresh.set(secid, {
+                            pct: (fday / base - 1) * 100, price: fday, base: base,
+                            asOf: '', type: 'PRE_MKT', ts: Date.now()
+                        });
+                    } catch (e) { /* 单只失败不影响其他 */ } finally {
+                        clearTimeout(timer);
+                    }
+                }
+            }));
+            return fresh;
         }
 
         async function refreshPreMarket(force) {
@@ -1904,20 +2045,41 @@
             if (!force && Date.now() - preMarketLastRound < preMarketTTL()) return;
             preMarketFetching = true;
             preMarketLastRound = Date.now();
-            const fresh = new Map();
-            let next = 0;
-            await Promise.all(Array.from({ length: Math.min(3, list.length) }, async () => {
-                while (next < list.length) {
-                    const stock = list[next++];
-                    const quote = await fetchPreMarketOne(stock);
-                    if (quote) fresh.set(getSecid(stock.code), quote);
+            let updated = 0;
+            try {
+                await ensurePreBase(list);
+                const live = await fetchPreMarketBatch(list);
+                if (live && live.size) {
+                    live.forEach((q, symbol) => {
+                        const stock = list.find(s => toYahooSymbol(getSecid(s.code)) === symbol);
+                        if (!stock) return;
+                        const secid = getSecid(stock.code);
+                        if (q.note) {
+                            preMarketCache[secid] = { pct: null, note: q.note, ts: Date.now() };
+                            return;
+                        }
+                        const cachedBase = preBaseCache[secid]?.base;
+                        const base = (cachedBase > 0) ? cachedBase : (q.cnbcBase > 0 ? q.cnbcBase : null);
+                        if (!(base > 0)) return;
+                        const pct = (q.price / base - 1) * 100;
+                        if (!Number.isFinite(pct)) return;
+                        preMarketCache[secid] = {
+                            pct: pct, price: q.price, base: base,
+                            asOf: q.hhmm, type: q.type, ts: Date.now()
+                        };
+                        updated++;
+                    });
+                } else {
+                    const fresh = await fetchPreMarketFallback(list);
+                    fresh.forEach((q, secid) => { preMarketCache[secid] = q; updated++; });
                 }
-            }));
-            fresh.forEach((quote, secid) => { preMarketCache[secid] = quote; });
-            preMarketFetching = false;
-            if (fresh.size) updateTable(true);
+            } catch (e) {
+                console.warn('盘前行情刷新失败', e);
+            } finally {
+                preMarketFetching = false;
+            }
+            if (updated) updateTable(true);
         }
-
         async function runFetcher() {
             while (fetchQueue.length > 0 && activeRequests < MAX_CONCURRENT) {
                 const { secid, code, resolve } = fetchQueue.shift();
@@ -2455,7 +2617,7 @@
             </tr><tr>
                 <th onclick="setSort('trend')" class="sortable ${sk('trend')}" style="width:30px">趋势 ${getSortIcon('trend')}</th>
                 <th>名称</th><th class="${show('code')}">代码</th><th class="${show('tags')}">属性 ${icon('tags')}</th>
-                <th onclick="setSort('pre')" class="sortable ${show('pre')} ${sk('pre')}" style="width:62px" title="盘前（盘后）扩展时段涨跌幅，按扩展时段最新价对上一收盘价计算；只有美股有数据，非美股留空。数据源 Yahoo 扩展时段报价；盘前成交清淡时可能滞后几分钟">盘前 ${getSortIcon('pre')}</th>
+                <th onclick="setSort('pre')" class="sortable ${show('pre')} ${sk('pre')}" style="width:62px" title="盘前（盘后）扩展时段涨跌幅，按扩展时段最新价对上一收盘价计算；只有美股有数据，非美股留空。数据源 CNBC 扩展时段实时报价，20 秒一轮；成交清淡的票会隔几分钟才有新成交">盘前 ${getSortIcon('pre')}</th>
                 <th onclick="setSort('chg')" class="sortable ${sk('chg')}">涨跌 ${getSortIcon('chg')}</th>
                 <th onclick="setSort('score')" class="sortable ${sk('score')}" title="点击按得分排序">Score ${getSortIcon('score')}</th>
                 ${historicalMode ? `<th onclick="setSort('intervalChange')" class="sortable ${sk('intervalChange')}" title="${historicalDateStr}收盘至最新价；非交易日取此前最近交易日，不含现金分红">区间涨跌幅 ${getSortIcon('intervalChange')}</th>` : ''}
@@ -2605,15 +2767,21 @@
                 const cls = `${show('pre')} pre-cell`;
                 if (historicalMode) return `<td class="${cls}"></td>`;   // 历史截面里不掺实时盘前数
                 if (!isUSStock(i.code)) return `<td class="${cls}"></td>`;
+                const clock = preUsClock();
+                if (clock.weekday && clock.minutes >= 570 && clock.minutes < 960) {
+                    // 正常时段里盘前数只会停在同一时刻，摆着容易误读成实时，干脆让位给「涨跌」列
+                    return `<td class="${cls}"><span class="pre-na" title="正常交易时段不单列盘前，请看「涨跌」列；收盘后这里显示盘后涨跌">—</span></td>`;
+                }
                 const q = preMarketCache[getSecid(i.code)];
                 if (!q || !Number.isFinite(q.pct)) {
-                    return `<td class="${cls}"><span class="pre-na" title="取不到该标的的扩展时段报价，或交易所不提供盘前盘后数据">—</span></td>`;
+                    return `<td class="${cls}"><span class="pre-na" title="${esc((q && q.note) || '取不到该标的的扩展时段报价，或交易所不提供盘前盘后数据')}">—</span></td>`;
                 }
                 const txt = `${q.pct >= 0 ? '+' : ''}${q.pct.toFixed(2)}%`;
+                const stage = q.type === 'POST_MKT' ? '盘后' : '盘前';
                 const tip = [
-                    `盘前/盘后价 ${q.price != null ? q.price.toFixed(2) : '—'}　上一收盘 ${q.prev != null ? q.prev.toFixed(2) : '—'}`,
-                    `相对上一收盘 ${txt}，含正常时段以外的盘前盘后成交`,
-                    `取数 ${new Date(q.ts).toLocaleTimeString('zh-CN', {hour12: false})}　数据源 Yahoo 扩展时段报价；盘前成交清淡时可能滞后几分钟`
+                    `${stage}价 ${q.price != null ? q.price.toFixed(2) : '—'}　上一收盘 ${q.base != null ? q.base.toFixed(2) : '—'}`,
+                    `相对上一收盘 ${txt}　${stage}报价时间 ${q.asOf ? q.asOf + ' ET' : '—'}`,
+                    `来源 CNBC 扩展时段报价（实时），上一收盘与「涨跌」列同口径；成交清淡的票会隔几分钟才有新成交`
                 ].filter(Boolean).join('\n');
                 return `<td class="${cls}"><span class="pre-val ${q.pct >= 0 ? 'pre-up' : 'pre-down'}" title="${esc(tip)}">${txt}</span></td>`;
             };
@@ -3426,7 +3594,7 @@
         // 盘前列自己带节流：开机先抓一轮，之后每 30 秒问一次，真到轮次才发请求。
         // 这样不依赖「开启监控」是否点过，也不受常规行情接口成不成功的影响。
         setTimeout(function () { if (stocks.length) refreshPreMarket(); }, 1500);
-        setInterval(function () { if (!document.hidden && stocks.length) refreshPreMarket(); }, 30000);
+        setInterval(function () { if (!document.hidden && stocks.length) refreshPreMarket(); }, 10000);
 
         document.addEventListener('keydown', (event) => {
             if (event.key === 'Escape') { closeWatchlistModal(); closeScoreDetails(); closeDevYearPicker(); closeBrokerTip(); closeFillMenu(); closeValTip(); }
