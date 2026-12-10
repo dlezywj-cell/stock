@@ -1836,7 +1836,9 @@
         // （台积电现价 337.68、昨收 341.43，它给 -0.72%，实际约 -1.10%）。
         const US_MARKETS = new Set(['105', '106', '107']);
         const CNBC_QUOTE_API = 'https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol';
-        const PRE_FAST_TTL = 20000;        // 美东 04:00–20:00 扩展时段：20 秒一轮（批量，一条请求）
+        // 盘前列不自己起定时器：它挂在 updateTable 的行情刷新里，和「涨跌」列同一拍。
+        // 点「▶ 开启」每 5 秒跳一次，点「⏸ 暂停」就冻住，和实时行情完全一个逻辑。
+        const PRE_FAST_TTL = 4000;         // 美东 04:00–20:00 扩展时段：跟 5 秒刷新一拍（批量，一条请求）
         const PRE_SLOW_TTL = 60000;        // 美东其余时段（23 小时交易的隔夜段）：1 分钟一轮
         const PRE_WEEKEND_TTL = 1800000;   // 周末：半小时一轮
         const PRE_BASE_RETRY = 600000;     // 基准收盘取失败时，10 分钟后再试
@@ -2038,48 +2040,64 @@
 
         async function refreshPreMarket(force) {
             if (preMarketFetching) return;
-            // 列隐藏时不抓，免得整屏看 A 股还在打美股接口；force 只给手动开列那一下用
+            // 列隐藏时不抓，免得整屏看 A 股还在打美股接口；force 只给开机、开列、按「开启」那几下用
             if (!force && !viewSettings.showPre) return;
+            // 跟实时开关走：暂停时连一次都不再打，数字冻在那一刻
+            if (!force && !intervalId) return;
             const list = stocks.filter(s => isUSStock(s.code));
             if (!list.length) return;
             if (!force && Date.now() - preMarketLastRound < preMarketTTL()) return;
             preMarketFetching = true;
             preMarketLastRound = Date.now();
-            let updated = 0;
+            let painted = 0;
+            const apply = (live) => {
+                let n = 0;
+                live.forEach((q, symbol) => {
+                    const stock = list.find(s => toYahooSymbol(getSecid(s.code)) === symbol);
+                    if (!stock) return;
+                    const secid = getSecid(stock.code);
+                    if (q.note) {
+                        preMarketCache[secid] = { pct: null, note: q.note, ts: Date.now() };
+                        return;
+                    }
+                    const cachedBase = preBaseCache[secid]?.base;
+                    // 基准还没取回来时先用 CNBC 的上一收盘顶上，Yahoo 基准到了再算一遍覆盖掉，
+                    // 免得首屏空着等十几秒
+                    const base = (cachedBase > 0) ? cachedBase : (q.cnbcBase > 0 ? q.cnbcBase : null);
+                    if (!(base > 0)) return;
+                    const pct = (q.price / base - 1) * 100;
+                    if (!Number.isFinite(pct)) return;
+                    preMarketCache[secid] = {
+                        pct: pct, price: q.price, base: base,
+                        asOf: q.hhmm, type: q.type, provisional: !(cachedBase > 0), ts: Date.now()
+                    };
+                    n++;
+                });
+                if (n) { painted += n; updateTable(true); }
+            };
             try {
-                await ensurePreBase(list);
+                const basePromise = ensurePreBase(list);
                 const live = await fetchPreMarketBatch(list);
                 if (live && live.size) {
-                    live.forEach((q, symbol) => {
-                        const stock = list.find(s => toYahooSymbol(getSecid(s.code)) === symbol);
-                        if (!stock) return;
-                        const secid = getSecid(stock.code);
-                        if (q.note) {
-                            preMarketCache[secid] = { pct: null, note: q.note, ts: Date.now() };
-                            return;
-                        }
-                        const cachedBase = preBaseCache[secid]?.base;
-                        const base = (cachedBase > 0) ? cachedBase : (q.cnbcBase > 0 ? q.cnbcBase : null);
-                        if (!(base > 0)) return;
-                        const pct = (q.price / base - 1) * 100;
-                        if (!Number.isFinite(pct)) return;
-                        preMarketCache[secid] = {
-                            pct: pct, price: q.price, base: base,
-                            asOf: q.hhmm, type: q.type, ts: Date.now()
-                        };
-                        updated++;
-                    });
+                    apply(live);
+                    await basePromise;   // 基准到齐后再校一次，把 CNBC 临时基准的数字换成同口径
+                    apply(live);
                 } else {
+                    await basePromise;
                     const fresh = await fetchPreMarketFallback(list);
-                    fresh.forEach((q, secid) => { preMarketCache[secid] = q; updated++; });
+                    if (fresh.size) {
+                        fresh.forEach((q, secid) => { preMarketCache[secid] = q; });
+                        painted += fresh.size;
+                        updateTable(true);
+                    }
                 }
             } catch (e) {
                 console.warn('盘前行情刷新失败', e);
             } finally {
                 preMarketFetching = false;
             }
-            if (updated) updateTable(true);
         }
+
         async function runFetcher() {
             while (fetchQueue.length > 0 && activeRequests < MAX_CONCURRENT) {
                 const { secid, code, resolve } = fetchQueue.shift();
@@ -2617,7 +2635,7 @@
             </tr><tr>
                 <th onclick="setSort('trend')" class="sortable ${sk('trend')}" style="width:30px">趋势 ${getSortIcon('trend')}</th>
                 <th>名称</th><th class="${show('code')}">代码</th><th class="${show('tags')}">属性 ${icon('tags')}</th>
-                <th onclick="setSort('pre')" class="sortable ${show('pre')} ${sk('pre')}" style="width:62px" title="盘前（盘后）扩展时段涨跌幅，按扩展时段最新价对上一收盘价计算；只有美股有数据，非美股留空。数据源 CNBC 扩展时段实时报价，20 秒一轮；成交清淡的票会隔几分钟才有新成交">盘前 ${getSortIcon('pre')}</th>
+                <th onclick="setSort('pre')" class="sortable ${show('pre')} ${sk('pre')}" style="width:62px" title="盘前（盘后）扩展时段涨跌幅，按扩展时段最新价对上一收盘价计算；只有美股有数据，非美股留空。数据源 CNBC 扩展时段实时报价，跟着「▶ 开启 / ⏸ 暂停」与「涨跌」列同拍刷新；成交清淡的票会隔几分钟才有新成交">盘前 ${getSortIcon('pre')}</th>
                 <th onclick="setSort('chg')" class="sortable ${sk('chg')}">涨跌 ${getSortIcon('chg')}</th>
                 <th onclick="setSort('score')" class="sortable ${sk('score')}" title="点击按得分排序">Score ${getSortIcon('score')}</th>
                 ${historicalMode ? `<th onclick="setSort('intervalChange')" class="sortable ${sk('intervalChange')}" title="${historicalDateStr}收盘至最新价；非交易日取此前最近交易日，不含现金分红">区间涨跌幅 ${getSortIcon('intervalChange')}</th>` : ''}
@@ -3224,6 +3242,7 @@
 
             if(!intervalId) { 
                 updateTable(); 
+                refreshPreMarket(true);   // 一按开启先把盘前列补到最新，不等下一拍
                 intervalId = setInterval(updateTable, 5000); 
             } 
         }
@@ -3591,10 +3610,9 @@
             window.addEventListener('resize', closeValTip);
         })();
         /* ==VALBAND-JS-END== */
-        // 盘前列自己带节流：开机先抓一轮，之后每 30 秒问一次，真到轮次才发请求。
-        // 这样不依赖「开启监控」是否点过，也不受常规行情接口成不成功的影响。
-        setTimeout(function () { if (stocks.length) refreshPreMarket(); }, 1500);
-        setInterval(function () { if (!document.hidden && stocks.length) refreshPreMarket(); }, 10000);
+        // 开机先抓一轮盘前，之后不再自己起定时器：刷新挂在 updateTable 的行情刷新里，
+        // 由「▶ 开启 / ⏸ 暂停」那个实时开关统一控制。
+        setTimeout(function () { if (stocks.length) refreshPreMarket(true); }, 1500);
 
         document.addEventListener('keydown', (event) => {
             if (event.key === 'Escape') { closeWatchlistModal(); closeScoreDetails(); closeDevYearPicker(); closeBrokerTip(); closeFillMenu(); closeValTip(); }
