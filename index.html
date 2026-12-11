@@ -1841,7 +1841,7 @@
         const PRE_FAST_TTL = 4000;         // 美东 04:00–20:00 扩展时段：跟 5 秒刷新一拍（批量，一条请求）
         const PRE_SLOW_TTL = 60000;        // 美东其余时段（23 小时交易的隔夜段）：1 分钟一轮
         const PRE_WEEKEND_TTL = 1800000;   // 周末：半小时一轮
-        const PRE_BASE_RETRY = 600000;     // 基准收盘取失败时，10 分钟后再试
+        const PRE_BASE_RETRY = 60000;      // 基准收盘取失败（或收盘还没翻到当天）时，一分钟后再试
         let preMarketCache = {};           // secid -> { pct, price, base, asOf, type, ts }
         let preBaseCache = {};             // secid -> { base, key, ts }
         let preMarketFetching = false;
@@ -1865,13 +1865,14 @@
             }
         }
 
-        function etDateStr() {
+        function etDateStr(ts) {
+            const when = ts ? new Date(ts) : new Date();
             try {
-                const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
+                const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(when);
                 const get = t => ((parts.find(p => p.type === t) || {}).value || '');
                 return `${get('year')}-${get('month')}-${get('day')}`;
             } catch (e) {
-                return new Date().toISOString().slice(0, 10);
+                return when.toISOString().slice(0, 10);
             }
         }
 
@@ -1905,7 +1906,7 @@
         };
 
         // 单只走 Yahoo chart 只为拿「上一收盘」：盘中用 previousClose，收盘后 regularMarketPrice 就是它
-        async function fetchYahooClose(stock) {
+        async function fetchYahooClose(stock, requireToday) {
             const symbol = toYahooSymbol(getSecid(stock.code));
             const target = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=1d&interval=1d&includePrePost=true`;
             const ctrl = new AbortController();
@@ -1916,19 +1917,21 @@
                 const json = await res.json();
                 const meta = json?.chart?.result?.[0]?.meta;
                 if (!meta) return null;
+                // regularMarketPrice 永远等于「最近一个正常时段的成交价」：
+                // 盘前时它是上一交易日收盘，盘后时它是当日收盘——正是两段各自要的基数。
+                // 正常时段之内它是现价，但那时这一列整体不显示，所以不用区分盘中/收盘。
                 const reg = Number(meta.regularMarketPrice);
-                const prev = Number(meta.previousClose ?? meta.chartPreviousClose);
-                const rmt = Number(meta.regularMarketTime);
-                const period = meta.currentTradingPeriod?.regular;
-                let regularOpen;
-                if (period && Number.isFinite(rmt) && Number(period.start) > 0 && Number(period.end) > 0) {
-                    regularOpen = rmt >= Number(period.start) && rmt <= Number(period.end);
-                } else {
-                    const m = usClockNow().minutes;
-                    regularOpen = m >= 570 && m < 960;   // 09:30–16:00 美东
+                if (reg > 0) {
+                    // 盘后必须用「当天」的收盘。刚过 16:00 时 Yahoo 可能还没翻到当天，
+                    // 这时宁可先不缓存，隔一分钟再取，否则整个晚上都会拿昨天的收盘当基数。
+                    if (requireToday) {
+                        const rmt = Number(meta.regularMarketTime) * 1000;
+                        if (!(rmt > 0) || etDateStr(rmt) !== etDateStr()) return null;
+                    }
+                    return reg;
                 }
-                if (regularOpen) return prev > 0 ? prev : (reg > 0 ? reg : null);
-                return reg > 0 ? reg : (prev > 0 ? prev : null);
+                const prev = Number(meta.previousClose ?? meta.chartPreviousClose);
+                return prev > 0 ? prev : null;
             } catch (e) {
                 return null;
             } finally {
@@ -1949,7 +1952,7 @@
             await Promise.all(Array.from({ length: Math.min(3, need.length) }, async () => {
                 while (next < need.length) {
                     const stock = need[next++];
-                    const base = await fetchYahooClose(stock);
+                    const base = await fetchYahooClose(stock, key.endsWith('-post'));
                     preBaseCache[getSecid(stock.code)] = { base: base, key: key, ts: Date.now() };
                 }
             }));
@@ -1994,7 +1997,7 @@
                         price: price,
                         type: type,
                         hhmm: m ? `${m[2]}:${m[3]}` : String(ext.last_timedate || ''),
-                        cnbcBase: cnbcNum(row.previous_day_closing || row.last)
+                        cnbcBase: cnbcNum(row.last || row.previous_day_closing)
                     });
                 });
                 return out;
@@ -2635,7 +2638,7 @@
             </tr><tr>
                 <th onclick="setSort('trend')" class="sortable ${sk('trend')}" style="width:30px">趋势 ${getSortIcon('trend')}</th>
                 <th>名称</th><th class="${show('code')}">代码</th><th class="${show('tags')}">属性 ${icon('tags')}</th>
-                <th onclick="setSort('pre')" class="sortable ${show('pre')} ${sk('pre')}" style="width:62px" title="盘前（盘后）扩展时段涨跌幅，按扩展时段最新价对上一收盘价计算；只有美股有数据，非美股留空。数据源 CNBC 扩展时段实时报价，跟着「▶ 开启 / ⏸ 暂停」与「涨跌」列同拍刷新；成交清淡的票会隔几分钟才有新成交">盘前 ${getSortIcon('pre')}</th>
+                <th onclick="setSort('pre')" class="sortable ${show('pre')} ${sk('pre')}" style="width:62px" title="盘前（盘后）涨跌幅：盘前用「盘前价 ÷ 昨收」，盘后用「盘后价 ÷ 今收」，只算扩展时段这一段，不含正常交易时段的涨跌。只有美股有数据，非美股留空。数据源 CNBC 扩展时段实时报价，跟着「▶ 开启 / ⏸ 暂停」与「涨跌」列同拍刷新；成交清淡的票会隔几分钟才有新成交">盘前 ${getSortIcon('pre')}</th>
                 <th onclick="setSort('chg')" class="sortable ${sk('chg')}">涨跌 ${getSortIcon('chg')}</th>
                 <th onclick="setSort('score')" class="sortable ${sk('score')}" title="点击按得分排序">Score ${getSortIcon('score')}</th>
                 ${historicalMode ? `<th onclick="setSort('intervalChange')" class="sortable ${sk('intervalChange')}" title="${historicalDateStr}收盘至最新价；非交易日取此前最近交易日，不含现金分红">区间涨跌幅 ${getSortIcon('intervalChange')}</th>` : ''}
@@ -2795,11 +2798,14 @@
                     return `<td class="${cls}"><span class="pre-na" title="${esc((q && q.note) || '取不到该标的的扩展时段报价，或交易所不提供盘前盘后数据')}">—</span></td>`;
                 }
                 const txt = `${q.pct >= 0 ? '+' : ''}${q.pct.toFixed(2)}%`;
-                const stage = q.type === 'POST_MKT' ? '盘后' : '盘前';
+                const isPost = q.type === 'POST_MKT';
+                const stage = isPost ? '盘后' : '盘前';
+                const baseLabel = isPost ? '今收' : '昨收';
                 const tip = [
-                    `${stage}价 ${q.price != null ? q.price.toFixed(2) : '—'}　上一收盘 ${q.base != null ? q.base.toFixed(2) : '—'}`,
-                    `相对上一收盘 ${txt}　${stage}报价时间 ${q.asOf ? q.asOf + ' ET' : '—'}`,
-                    `来源 CNBC 扩展时段报价（实时），上一收盘与「涨跌」列同口径；成交清淡的票会隔几分钟才有新成交`
+                    `${stage}价 ${q.price != null ? q.price.toFixed(2) : '—'}　${baseLabel} ${q.base != null ? q.base.toFixed(2) : '—'}`,
+                    `相对${baseLabel} ${txt}　${stage}报价时间 ${q.asOf ? q.asOf + ' ET' : '—'}`,
+                    `${stage}涨跌只算${stage}这一段，不含正常交易时段的涨跌；${baseLabel}取 Yahoo 与「涨跌」列同口径`,
+                    `来源 CNBC 扩展时段报价（实时），成交清淡的票会隔几分钟才有新成交`
                 ].filter(Boolean).join('\n');
                 return `<td class="${cls}"><span class="pre-val ${q.pct >= 0 ? 'pre-up' : 'pre-down'}" title="${esc(tip)}">${txt}</span></td>`;
             };
