@@ -2628,7 +2628,7 @@
             const allSel = rows.length>0 && rows.every(i=>selectedCodes.has(i.code));
 
             let html = `<table><thead><tr>
-                <th class="th-basic" colspan="${5 + (historicalMode?1:0) + (viewSettings.showCode?1:0) + (viewSettings.showTags?1:0) + (viewSettings.showPre?1:0) + (viewSettings.showCap?1:0) + (viewSettings.showReport?1:0)}">📊 基础行情</th>
+                <th class="th-basic" colspan="${4 + (historicalMode?1:0) + (viewSettings.showCode?1:0) + (viewSettings.showTags?1:0) + (viewSettings.showPre?1:0) + (viewSettings.showCap?1:0) + (viewSettings.showReport?1:0)}">📊 基础行情</th>
                 <th class="th-pe" colspan="4">💰 PE (利润)</th><th class="th-ps" colspan="4">🚀 PS (营收)</th>
                 <th rowspan="2" class="sortable ${show('update')} ${sk('last_update')}" onclick="setSort('last_update')" style="width:70px">📅 ${getSortIcon('last_update')}</th>
                 <th rowspan="2" class="sortable ${sk('consdev')}" onclick="setSort('consdev')" style="width:124px" title="${devColTitle()}">偏离券商预期 <span class="dev-refresh" onclick="event.stopPropagation();refreshConsensus(this)" title="重拉一次券商一致预期快照并重算这一列。券商预期由每周一刷新，此处用于随时拿到最新一次快照">⟳</span> ${getSortIcon('consdev')}</th>
@@ -2809,7 +2809,7 @@
                 ].filter(Boolean).join('\n');
                 return `<td class="${cls}"><span class="pre-val ${q.pct >= 0 ? 'pre-up' : 'pre-down'}" title="${esc(tip)}">${txt}</span></td>`;
             };
-            if(rows.length===0) html+=`<tr><td colspan="${16 + (historicalMode?1:0) + ['code','tags','pre','cap','report','update','action'].filter(k=>viewSettings['show'+k.charAt(0).toUpperCase()+k.slice(1)]).length}" style="text-align:center;padding:20px;color:#ccc">无数据</td></tr>`;
+            if(rows.length===0) html+=`<tr><td colspan="${15 + (historicalMode?1:0) + ['code','tags','pre','cap','report','update','action'].filter(k=>viewSettings['show'+k.charAt(0).toUpperCase()+k.slice(1)]).length}" style="text-align:center;padding:20px;color:#ccc">无数据</td></tr>`;
             else rows.forEach((i, rowIndex) => {
                 const p = (v) => `<span style="color:${parseFloat(v)>=0?'#d32f2f':'#2e7d32'};font-weight:${Math.abs(v)>30?'800':'bold'}">${v==='-'?'-':v+'%'}</span>`;
                 const u = i.logs?.[0]?.date ? `<span style="font-size:11px;color:#666;display:block;line-height:1.2">${i.logs[0].date.split(' ')[0]}<br><span style="color:#999;font-size:10px">${i.logs[0].date.split(' ')[1] || ''}</span></span>` : '-';
