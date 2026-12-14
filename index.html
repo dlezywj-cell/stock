@@ -1818,6 +1818,8 @@
                 if (status) status.title = `已刷新 ${fresh.size}/${snapshot.length}；显示数据源最新可用行情，非交易时段为最近报价。`;
                 // 盘前列自带节流（默认 2 分钟一轮），这里只管把轮询搭上常规行情的车
                 refreshPreMarket();
+                // 总股本每天补一次（缺当天数据才会发请求），市值随后按「现价 × 总股本」自算
+                ensureShareCounts();
             })().catch(error => {
                 console.warn('行情刷新失败', error);
                 setQuoteStatus('行情刷新失败，保留旧值，请重试');
@@ -1826,6 +1828,90 @@
                 if (button) button.disabled = false;
             });
             return quoteRefreshPromise;
+        }
+
+        // ===== 总股本锚定：市值 = 现价 × 总股本 =====
+        // 腾讯给的美股总市值（field 45）用的是它自己的股本快照，遇到增发会滞后一两个月：
+        // 美光 2026-11-18 已发行普通股由 11.33 亿股变 12.81 亿股，腾讯仍按旧股本算，市值少了约 13%
+        //（9,078 亿美元 vs 真实 10,215 亿美元）。A股/港股的市值字段与交易所股本一致，不用锚定。
+        // 所以美股每天向 CNBC 取一次 sharesout（与 Wind/东财同口径），缓存到本地，之后市值一律自己算：
+        // 与价格同拍刷新、增发当天就能跟上，也不受行情源切换影响。
+        const SHARE_STORAGE_KEY = 'stock_sys_shares';
+        let shareCache = (() => { try { return JSON.parse(APP_STORAGE.getItem(SHARE_STORAGE_KEY)) || {}; } catch (e) { return {}; } })();
+        let shareFetching = false;
+
+        function sharesToday(secid) {
+            const rec = shareCache[secid];
+            return rec && rec.d === getLocalDateStr() && rec.s > 0 ? rec.s : 0;
+        }
+
+        function saveShareCache() {
+            try { APP_STORAGE.setItem(SHARE_STORAGE_KEY, JSON.stringify(shareCache)); } catch (e) {}
+        }
+
+        // CNBC 的股本写法是 "1.28B" / "14.53B"
+        function parseCnbcShares(v) {
+            const m = /^([\d.]+)\s*([TBMK])$/i.exec(String(v || '').trim());
+            if (!m) return 0;
+            const n = parseFloat(m[1]);
+            const mult = { T: 1e12, B: 1e9, M: 1e6, K: 1e3 }[m[2].toUpperCase()] || 0;
+            return n > 0 ? n * mult : 0;
+        }
+
+        // 每天一轮：只补「今天还没有股本」的美股，已经在当天缓存里的不会再请求。
+        async function ensureShareCounts() {
+            if (shareFetching) return;
+            const pending = stocks.filter(s => isUSStock(s.code) && !sharesToday(getSecid(s.code)));
+            if (!pending.length) return;
+            shareFetching = true;
+            const today = getLocalDateStr();
+            let got = 0;
+            try {
+                let next = 0;
+                await Promise.all(Array.from({ length: 2 }, async () => {
+                    while (next < pending.length) {
+                        const batch = pending.slice(next, next += 40);
+                        const bySymbol = new Map();
+                        batch.forEach(s => bySymbol.set(toYahooSymbol(getSecid(s.code)).toUpperCase(), s));
+                        const url = CNBC_QUOTE_API + '?symbols=' + Array.from(bySymbol.keys()).map(encodeURIComponent).join('|')
+                            + '&requestMethod=itv&noform=1&partnerId=2&fund=1&exthrs=1&output=json&events=1';
+                        const ctrl = new AbortController();
+                        const timer = setTimeout(() => ctrl.abort(), 10000);
+                        try {
+                            const res = await fetch(url, { signal: ctrl.signal, cache: 'no-store' });
+                            if (!res.ok) continue;
+                            const json = await res.json();
+                            const raw = json?.FormattedQuoteResult?.FormattedQuote;
+                            const rows = Array.isArray(raw) ? raw : (raw ? [raw] : []);
+                            rows.forEach(row => {
+                                const stock = bySymbol.get(String(row.symbol || '').toUpperCase());
+                                if (!stock) return;
+                                const shares = parseCnbcShares(row.sharesout);
+                                if (!(shares > 0)) return;
+                                shareCache[getSecid(stock.code)] = { s: shares, d: today };
+                                got++;
+                            });
+                        } catch (e) {
+                        } finally {
+                            clearTimeout(timer);
+                        }
+                    }
+                }));
+                if (got) saveShareCache();
+            } catch (e) {
+                console.warn('总股本刷新失败，先沿用行情源自带的市值', e);
+            } finally {
+                shareFetching = false;
+                if (got) updateTable(true);
+            }
+        }
+
+        // 本币计价单位：市值列不折算汇率，只标币种
+        function capUnit(code) {
+            const market = getSecid(code).split('.')[0];
+            if (market === '116') return '亿港元';
+            if (market === '105' || market === '106' || market === '107') return '亿美元';
+            return '亿元';
         }
 
         // ===== 盘前（盘后）涨跌幅：只有美股有 =====
@@ -2445,11 +2531,19 @@
 
                 const m = cachedMarketData[getSecid(s.code)] || cachedMarketData[rawCode] || {};
                 
-                let cap=0, chg="0.00", valid=false, currentPrice=0;
-                if (m.f12) { 
-                    let p=parseFloat(m.f2)||parseFloat(m.f18), mc=parseFloat(m.f20); 
+                let cap=0, chg="0.00", valid=false, currentPrice=0, capShares=0;
+                if (m.f12) {
+                    let p=parseFloat(m.f2)||parseFloat(m.f18), mc=parseFloat(m.f20);
                     if(Number.isFinite(p) && p>0) currentPrice=p;
-                    if(currentPrice>0 && Number.isFinite(mc) && mc>0){ cap=mc/100000000; chg=parseFloat(m.f3).toFixed(2); valid=true; }
+                    // 市值 = 现价 × 总股本（股本每日取自东方财富，与 Wind 同口径），现价取实时行情；
+                    // 拿不到股本时才退回数据源自带的总市值字段（腾讯的美股股本快照会滞后）
+                    const shares = sharesToday(getSecid(s.code));
+                    if (currentPrice > 0 && shares > 0) {
+                        cap = currentPrice * shares / 1e8; capShares = shares;
+                        chg = parseFloat(m.f3).toFixed(2); valid = true;
+                    } else if (currentPrice>0 && Number.isFinite(mc) && mc>0) {
+                        cap = mc/100000000; chg=parseFloat(m.f3).toFixed(2); valid=true;
+                    }
                 }
 
                 // 历史截面模式：市值 = 最新市值 × (历史收盘价 / 最新价)，等价于「最新股数 × 历史收盘价」
@@ -2492,7 +2586,7 @@
                 const score = StockScore.calculate({ ...s, profit: eff.p, revenue: eff.r }, { cap:dataValid ? displayCap : null, trend:trendState });
                 const intervalChange = historicalMode ? getIntervalChangePct(histSeries, currentPrice) : null;
                 const pre = preMarketCache[getSecid(s.code)];
-                return { ...s, cap: displayCap, chg: displayChg, valid: dataValid, peRes:pe, psRes:ps, trend, score, intervalChange, reportDateInfo: getReportDateInfo(s.code), eff,
+                return { ...s, cap: displayCap, chg: displayChg, valid: dataValid, capShares, capUnit: capUnit(s.code), peRes:pe, psRes:ps, trend, score, intervalChange, reportDateInfo: getReportDateInfo(s.code), eff,
                     prePct: (historicalMode || !pre || !Number.isFinite(pre.pct)) ? null : pre.pct };
             });
             
@@ -2626,6 +2720,16 @@
             const show = (k) => viewSettings['show'+k.charAt(0).toUpperCase()+k.slice(1)]?'':'col-hidden';
             const sk = (k) => sortState.key===k ? 'th-sorted' : ''; 
             const allSel = rows.length>0 && rows.every(i=>selectedCodes.has(i.code));
+            // 市值单元格悬停：交代币种、股本来源和算法，避免把「亿美元」当「亿元」读
+            const capTip = (i) => {
+                if (!i.cap || !i.valid) return '暂无市值：行情或总股本缺失';
+                const parts = [`本币市值 ${i.cap.toFixed(2)} ${i.capUnit || ''}`.trim()];
+                if (i.capShares) parts.push(`总股本 ${(i.capShares/1e8).toFixed(2)} 亿股（CNBC 披露股本，每日更新一次）`);
+                else parts.push('市值取行情源自带的总市值字段（A股、港股的该字段与交易所股本一致）');
+                parts.push('市值 = 实时价 × 总股本，「▶ 开启」时每 5 秒跟价格刷新');
+                if (historicalMode) parts.push('历史截面：按该日收盘价对最新市值等比折算');
+                return parts.join('\n');
+            };
 
             let html = `<table><thead><tr>
                 <th class="th-basic" colspan="${4 + (historicalMode?1:0) + (viewSettings.showCode?1:0) + (viewSettings.showTags?1:0) + (viewSettings.showPre?1:0) + (viewSettings.showCap?1:0) + (viewSettings.showReport?1:0)}">📊 基础行情</th>
@@ -2642,7 +2746,7 @@
                 <th onclick="setSort('chg')" class="sortable ${sk('chg')}">涨跌 ${getSortIcon('chg')}</th>
                 <th onclick="setSort('score')" class="sortable ${sk('score')}" title="点击按得分排序">Score ${getSortIcon('score')}</th>
                 ${historicalMode ? `<th onclick="setSort('intervalChange')" class="sortable ${sk('intervalChange')}" title="${historicalDateStr}收盘至最新价；非交易日取此前最近交易日，不含现金分红">区间涨跌幅 ${getSortIcon('intervalChange')}</th>` : ''}
-                <th onclick="setSort('cap')" class="sortable ${show('cap')} ${sk('cap')}">市值 ${getSortIcon('cap')}</th>
+                <th onclick="setSort('cap')" class="sortable ${show('cap')} ${sk('cap')}" title="市值 = 实时价 × 总股本。美股总股本每日取一次 CNBC 的 sharesout（与 Wind 同口径，能跟上增发；腾讯的美股股本快照会滞后）；A股、港股直接用行情源的总市值字段。单位是本币亿：A股 亿元、港股 亿港元、美股 亿美元，不折算汇率，因此跨市场比大小与排序无意义。">市值 ${getSortIcon('cap')}</th>
                 <th onclick="setSort('report_date')" class="sortable ${show('report')} ${sk('report_date')}">财报日 ${getSortIcon('report_date')}</th>
                 <th onclick="setSort('profit')" class="sortable ${sk('profit')}">净利 ${getSortIcon('profit')}</th><th>合理PE</th><th onclick="setSort('pe_down')" class="sortable ${sk('pe_down')}">下% ${icon('pe_down')}</th><th onclick="setSort('pe_up')" class="sortable ${sk('pe_up')}">上% ${icon('pe_up')}</th>
                 <th onclick="setSort('revenue')" class="sortable ${sk('revenue')}">营收 ${getSortIcon('revenue')}</th><th>合理PS</th><th onclick="setSort('ps_down')" class="sortable ${sk('ps_down')}">下% ${icon('ps_down')}</th><th onclick="setSort('ps_up')" class="sortable ${sk('ps_up')}">上% ${icon('ps_up')}</th>
@@ -2822,7 +2926,7 @@
                     <td style="font-weight:bold;color:${parseFloat(i.chg)>=0?'#d32f2f':'#2e7d32'}">${i.chg==='-'?'-':i.chg+'%'}</td>
                     <td><button class="score-button" onclick="showScoreDetails(${rowIndex})" title="查看评分明细">${i.score.total === null ? '—' : i.score.total.toFixed(1)}</button></td>
                     ${historicalMode ? `<td class="interval-change" style="font-weight:bold;color:${i.intervalChange === null ? '#888' : i.intervalChange >= 0 ? '#d32f2f' : '#2e7d32'}">${i.intervalChange === null ? '—' : (Math.round(i.intervalChange * 100) / 100).toFixed(2) + '%'}</td>` : ''}
-                    <td class="${show('cap')}" style="font-family:monospace">${i.cap?i.cap.toFixed(2):'-'}</td>
+                    <td class="${show('cap')}" style="font-family:monospace" title="${esc(capTip(i))}">${i.cap?i.cap.toFixed(2):'-'}</td>
                     <td class="${show('report')}">${formatReportDateCell(i.reportDateInfo)}</td>
                     ${fillCell(i,'p')}${valCell(i,'pe')}<td>${p(i.peRes.down)}</td><td>${p(i.peRes.up)}</td>
                     ${fillCell(i,'r')}${valCell(i,'ps')}<td>${p(i.psRes.down)}</td><td>${p(i.psRes.up)}</td>
