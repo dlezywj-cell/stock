@@ -573,8 +573,8 @@
         </div>
     </div>
 
-    <div id="hist-banner" style="display:none; background:#fff3cd; border:1px solid #ffc107; color:#856404; padding:8px 15px; border-radius:6px; margin-bottom:10px; font-size:12px;">
-        📅 当前展示 <b id="hist-banner-date"></b> 收盘截面估算市值与空间（假设股数不变，按当日收盘价与最新价比例换算），涨跌幅与趋势箭头也已切换为「以该日为基准」的口径 — <a href="#" onclick="resetHistoricalDate();return false;" style="color:#856404;text-decoration:underline;">恢复最新数据</a>
+    <div id="hist-banner" style="display:none; background:#fff3cd; border:1px solid #ffc107; color:#856404; padding:8px 15px; border-radius:6px; margin-bottom:10px; font-size:12px; line-height:1.7;">
+        📅 当前展示 <b id="hist-banner-date"></b> 收盘截面：市值按当日收盘价折算（股数按最新股本，假设不变），涨跌与趋势箭头按该日计算；<span id="hist-banner-fund">业绩预测、估值区间与置信系数按当天保存版本还原。</span> — <a href="#" onclick="resetHistoricalDate();return false;" style="color:#856404;text-decoration:underline;">恢复最新数据</a>
     </div>
     <div id="result"></div>
     <div id="dev-tip" role="tooltip"></div>
@@ -699,6 +699,8 @@
         let historicalMode = false;
         let historicalDateStr = null;
         let historicalSeriesCache = {}; // key: `${code}_${dateStr}` -> 截止该日期的收盘价序列(数组,最后一项=该日收盘价) 或 null
+        let historicalSnapshot = null;  // 所选日期当天保存的业绩/估值快照（data.json + consensus.json）
+        const historicalSnapshotCache = {}; // dateStr -> snapshot
         
         function updateProgress(done, total) {
             const bar = document.getElementById('progress-bar-container');
@@ -1198,8 +1200,8 @@
         };
 
         // 取某只股票某一年度的券商一致预期；该年度没有数据返回 null
-        const autoYearVal = (code, year) => {
-            const w = consensusData[code];
+        const autoYearVal = (code, year, table) => {
+            const w = (table || consensusData)[code];
             if (!w || !Array.isArray(w.cands)) return null;
             const c = w.cands.find((x) => String(x.y) === String(year));
             if (!c) return null;
@@ -1214,11 +1216,14 @@
             ? { mode: 'auto', year: String(fillSettings.year) }
             : { mode: 'self' });
 
-        // 这一只用哪个来源：s.fill 缺失=跟随全局；'self'=强制自填；'YYYY'=强制自动取该年
-        const fillTarget = (s) => {
+        // 这一只用哪个来源：s.fill 缺失=跟随全局；'self'=强制自填；'YYYY'=强制自动取该年。
+        // 历史截面不跟随本机当前的全局开关（历史没有记录当时的全局选择），只认数据里写死的 fill：
+        // fill 为年份 → 当时的券商一致预期快照；'self' 或空 → 当时的自填值。
+        const fillTarget = (s, opts) => {
             const f = s && s.fill;
             if (f === 'self') return { mode: 'self', year: '', pinned: true };
             if (f) return { mode: 'auto', year: String(f), pinned: true };
+            if (opts && opts.historical) return { mode: 'self', year: '', pinned: false };
             const g = fillGlobal();
             return { mode: g.mode, year: g.year || '', pinned: false };
         };
@@ -1231,15 +1236,15 @@
         };
 
         // 生效值：解析出最终参与计算的净利与营收，并分别标注来源
-        const fillResolve = (s) => {
-            const t = fillTarget(s);
+        const fillResolve = (s, opts) => {
+            const t = fillTarget(s, opts);
             const out = {
                 mode: t.mode, year: t.year, pinned: t.pinned,
                 p: selfNum(s.profit), r: selfNum(s.revenue),
                 pSrc: 'self', rSrc: 'self', fellBack: false,
             };
             if (t.mode === 'auto' && t.year) {
-                const a = autoYearVal(s.code, t.year);
+                const a = autoYearVal(s.code, t.year, opts && opts.consensus);
                 if (a) {
                     if (a.p !== null) { out.p = a.p; out.pSrc = 'auto'; } else { out.fellBack = true; }
                     if (a.r !== null) { out.r = a.r; out.rSrc = 'auto'; } else { out.fellBack = true; }
@@ -1399,6 +1404,17 @@
         // 两种格子都可以点，点开来源菜单单独指定这一只。
         function fillCell(i, kind) {
             const shown = fillShown(i, kind);
+            if (i.histOutOfPool) {
+                return `<td class="fill-cell" title="所选日期当天（${historicalDateStr}）该股不在股票池历史快照中，没有当时的业绩预测">—</td>`;
+            }
+            if (historicalMode && i.histSnap) {
+                const kindName = kind === 'p' ? '归母净利润' : '营业收入';
+                const isAuto = !!(i.eff && (kind === 'p' ? i.eff.pSrc : i.eff.rSrc) === 'auto');
+                const srcTxt = isAuto
+                    ? `取自券商一致预期 ${i.eff.year}E 的历史快照`
+                    : `取自 ${fmtHistTime(i.histSnap.dataAt)} 保存的 data.json`;
+                return `<td class="fill-cell" title="${kindName} ${shown}：${srcTxt}（历史快照，只读）">${shown}</td>`;
+            }
             const e = i.eff || null;
             const src = e ? (kind === 'p' ? e.pSrc : e.rSrc) : 'self';
             const yr = String((e && e.year) || '');
@@ -2252,6 +2268,93 @@
             alert("已重置，正在重新拉取所有趋势数据...");
         }
 
+        // ---------- 历史截面：按所选日期还原当天的业绩预测与估值 ----------
+        // 数据源是私有仓库 data.json / consensus.json 的 GitHub 提交历史（与回测页同源）。
+        // 时点口径：所选日期按本地自然日，取当天 23:59:59 之前最后一次保存的版本；
+        // 当天没有保存记录（非交易日等）就沿用此前最近一次，与价格取「当日或之前最近交易日」一致。
+        function fmtHistTime(iso) {
+            if (!iso) return '';
+            const d = new Date(iso);
+            if (!Number.isFinite(d.getTime())) return String(iso);
+            const p = (n) => String(n).padStart(2, '0');
+            return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+        }
+        async function githubHistoryGet(cfg, apiPath) {
+            const url = `https://api.github.com/repos/${encodeURIComponent(cfg.username)}/${encodeURIComponent(cfg.repo)}/${apiPath}`;
+            const headers = { "Accept": "application/vnd.github+json" };
+            if (cfg.token) headers["Authorization"] = `token ${cfg.token}`;
+            const res = await fetch(url, { headers, cache: "no-store" });
+            if (!res.ok) {
+                const err = new Error(res.status === 404 ? '未找到历史记录' : `GitHub 接口 ${res.status}`);
+                err.status = res.status;
+                throw err;
+            }
+            return res.json();
+        }
+        async function findLastCommitBefore(cfg, file, untilIso) {
+            const rows = await githubHistoryGet(cfg,
+                `commits?path=${encodeURIComponent(file)}&sha=${encodeURIComponent(cfg.branch)}&until=${encodeURIComponent(untilIso)}&per_page=1`);
+            if (!Array.isArray(rows) || !rows.length) return null;
+            const c = rows[0];
+            return { sha: c.sha, at: c.commit?.committer?.date || c.commit?.author?.date || '', message: c.commit?.message || '' };
+        }
+        async function readGithubFileAt(cfg, file, sha) {
+            const payload = await githubHistoryGet(cfg, `contents/${encodeURIComponent(file)}?ref=${encodeURIComponent(sha)}`);
+            if (!payload || typeof payload.content !== 'string') throw new Error('历史文件无法读取');
+            return JSON.parse(b64_to_utf8(payload.content.replace(/\s/g, '')));
+        }
+        async function loadHistoricalSnapshot(dateStr) {
+            if (historicalSnapshotCache[dateStr]) return historicalSnapshotCache[dateStr];
+            const cfg = getGbConfig();
+            if (!cfg.username || !cfg.repo || !cfg.token) {
+                return { ok: false, reason: 'notoken', date: dateStr };
+            }
+            const dataPath = cfg.path || 'data.json';
+            const consPath = String(dataPath).replace(/[^/]*$/, 'consensus.json');
+            const untilIso = new Date(dateStr + 'T23:59:59+08:00').toISOString();
+            try {
+                const dataCommit = await findLastCommitBefore(cfg, dataPath, untilIso);
+                if (!dataCommit) return { ok: false, reason: 'empty', date: dateStr };
+                const [rawStocks, consCommit] = await Promise.all([
+                    readGithubFileAt(cfg, dataPath, dataCommit.sha),
+                    findLastCommitBefore(cfg, consPath, untilIso).catch((e) => {
+                        if (e && (e.status === 401 || e.status === 403)) throw e;
+                        return null;
+                    }),
+                ]);
+                let consPayload = null;
+                if (consCommit) consPayload = await readGithubFileAt(cfg, consPath, consCommit.sha).catch(() => null);
+                const byCode = {};
+                (Array.isArray(rawStocks) ? rawStocks : []).forEach((s) => {
+                    if (!s || !s.code) return;
+                    byCode[s.code] = {
+                        code: s.code, name: s.name,
+                        profit: s.profit, revenue: s.revenue,
+                        lowPE: s.lowPE, highPE: s.highPE, lowPS: s.lowPS, highPS: s.highPS,
+                        fill: s.fill,
+                        forecastUpdatedAt: StockScore.forecastDate(s),
+                    };
+                });
+                if (!Object.keys(byCode).length) return { ok: false, reason: 'badfile', date: dateStr };
+                const snap = {
+                    ok: true, date: dateStr,
+                    dataSha: dataCommit.sha, dataAt: dataCommit.at,
+                    consensusSha: consCommit ? consCommit.sha : null,
+                    consensusAt: consCommit ? consCommit.at : null,
+                    consensus: consPayload && consPayload.items ? consPayload.items : null,
+                    consensusMeta: consPayload && consPayload.updatedAt ? consPayload.updatedAt : '',
+                    consensusWindow: consPayload && consPayload.window && consPayload.window.days ? ('近 ' + consPayload.window.days + ' 天') : '',
+                    byCode,
+                };
+                historicalSnapshotCache[dateStr] = snap;
+                return snap;
+            } catch (e) {
+                console.warn('历史业绩/估值快照读取失败:', e);
+                return { ok: false, reason: (e && (e.status === 401 || e.status === 403 || e.status === 404)) ? 'auth' : 'network',
+                    message: e && e.message ? e.message : '', date: dateStr };
+            }
+        }
+
         // 拉取某支股票截止指定日期(或之前最近交易日)的一段收盘价序列
         // 序列最后一项 = 该日(或之前最近交易日)的收盘价，可用于市值换算；
         // 序列最后20项 = 以该日为基准的均线计算窗口，用于历史趋势箭头
@@ -2321,35 +2424,53 @@
             btn.innerText = '⏳ 拉取中...';
             btn.disabled = true;
 
-            const total = stocks.length;
-            let done = 0;
-            updateProgress(0, total);
-
-            const concurrency = 8;
-            let idx = 0;
-            async function worker() {
-                while (idx < stocks.length) {
-                    const s = stocks[idx++];
-                    await fetchHistoricalSeriesForDate(getSecid(s.code), s.code, dateVal);
-                    done++;
-                    updateProgress(done, total);
+            try {
+                // 先取所选日期当天保存的业绩/估值快照；取不到时由用户决定是否只看向的价格截面，
+                // 不把「最新业绩/估值」静默当成当天数据用。
+                const snap = await loadHistoricalSnapshot(dateVal);
+                if (!snap.ok) {
+                    const why = snap.reason === 'notoken' ? '未配置 GitHub Token（历史业绩/估值存在私有仓库，需要 Token 读取）'
+                        : snap.reason === 'empty' ? '该日期早于 GitHub 最早保存的 data.json（没有当天的保存记录）'
+                        : snap.reason === 'auth' ? 'GitHub 鉴权失败或没有该仓库的读取权限'
+                        : snap.reason === 'badfile' ? '历史 data.json 格式无法识别'
+                        : ('读取 GitHub 历史失败' + (snap.message ? '：' + snap.message : ''));
+                    const proceed = confirm(`无法还原 ${dateVal} 当天的业绩预测与估值：${why}。\n\n继续查看历史价格截面吗？业绩与估值将沿用当前最新版本，估值空间不代表当天。`);
+                    if (!proceed) return;
                 }
-            }
-            await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(stocks.length, 1)) }, worker));
 
-            historicalMode = true;
-            historicalDateStr = dateVal;
-            btn.innerText = originText;
-            btn.disabled = false;
-            document.getElementById('btn-reset-hist').style.display = 'inline-flex';
-            updateHistoricalIndicator();
-            updateTable(true);
-            await updateTable(); // Refresh the interval endpoint even when realtime is paused.
+                const total = stocks.length;
+                let done = 0;
+                updateProgress(0, total);
+
+                const concurrency = 8;
+                let idx = 0;
+                async function worker() {
+                    while (idx < stocks.length) {
+                        const s = stocks[idx++];
+                        await fetchHistoricalSeriesForDate(getSecid(s.code), s.code, dateVal);
+                        done++;
+                        updateProgress(done, total);
+                    }
+                }
+                await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(stocks.length, 1)) }, worker));
+
+                historicalMode = true;
+                historicalDateStr = dateVal;
+                historicalSnapshot = snap;
+                document.getElementById('btn-reset-hist').style.display = 'inline-flex';
+                updateHistoricalIndicator();
+                updateTable(true);
+                await updateTable(); // Refresh the interval endpoint even when realtime is paused.
+            } finally {
+                btn.innerText = originText;
+                btn.disabled = false;
+            }
         }
 
         function resetHistoricalDate() {
             historicalMode = false;
             historicalDateStr = null;
+            historicalSnapshot = null;
             if (sortState.key === 'intervalChange') sortState = { key:'score', dir:'desc' };
             const inp = document.getElementById('histDate');
             if (inp) inp.value = '';
@@ -2365,11 +2486,30 @@
             const mobileInd = document.getElementById('mobileHistIndicator');
             const banner = document.getElementById('hist-banner');
             const bannerDate = document.getElementById('hist-banner-date');
+            const bannerFund = document.getElementById('hist-banner-fund');
             if (historicalMode) {
                 if (ind) { ind.innerText = '📅 历史:' + historicalDateStr; ind.style.color = '#dc3545'; }
                 if (mobileInd) { mobileInd.innerText = '📅 历史'; mobileInd.style.color = '#dc3545'; }
                 if (banner) banner.style.display = 'block';
                 if (bannerDate) bannerDate.innerText = historicalDateStr;
+                const snap = historicalSnapshot;
+                if (banner && bannerFund) {
+                    if (snap && snap.ok) {
+                        const n = Object.keys(snap.byCode).length;
+                        const consTxt = snap.consensusAt ? `；券商一致预期取自 ${fmtHistTime(snap.consensusAt)}` : '；无当日券商一致预期快照';
+                        bannerFund.textContent = `业绩预测、估值区间与置信系数按当天保存版本还原（data.json ${fmtHistTime(snap.dataAt)}｜${n} 只｜${String(snap.dataSha).slice(0, 7)}${consTxt}）；当时不在股票池的标的显示「—」`;
+                        bannerFund.style.color = '';
+                        bannerFund.style.fontWeight = '';
+                        banner.style.background = '#fff3cd';
+                        banner.style.borderColor = '#ffc107';
+                    } else {
+                        bannerFund.textContent = '⚠️ 未取到当天保存的业绩/估值，当前仍沿用最新版本，估值空间不代表当天';
+                        bannerFund.style.color = '#dc3545';
+                        bannerFund.style.fontWeight = '700';
+                        banner.style.background = '#fdecea';
+                        banner.style.borderColor = '#f5c2c7';
+                    }
+                }
             } else {
                 if (ind) { ind.innerText = '🟢最新'; ind.style.color = '#28a745'; }
                 if (mobileInd) { mobileInd.innerText = '🟢最新'; mobileInd.style.color = '#28a745'; }
@@ -2565,13 +2705,25 @@
                 }
                 const dataValid = valid && !histMissing;
 
+                // 历史截面：业绩预测、估值倍数、预测日期还原为所选日期当天保存的版本；
+                // 当天不在股票池的标的没有当时预测，按「无预测」处理（不拿后来录入的值倒填）。
+                const histSnap = historicalMode && historicalSnapshot && historicalSnapshot.ok ? historicalSnapshot : null;
+                const histStk = histSnap ? histSnap.byCode[s.code] : null;
+                const histOutOfPool = !!(histSnap && !histStk);
+                const fund = histStk
+                    ? { ...s, profit: histStk.profit, revenue: histStk.revenue, lowPE: histStk.lowPE, highPE: histStk.highPE,
+                        lowPS: histStk.lowPS, highPS: histStk.highPS, fill: histStk.fill, forecastUpdatedAt: histStk.forecastUpdatedAt }
+                    : s;
+
                 // 净利与营收的生效值：可能是自填，也可能来自券商一致预期，逐字段判定
-                const eff = fillResolve(s);
+                const eff = histOutOfPool
+                    ? { mode: 'self', year: '', pinned: false, p: null, r: null, pSrc: 'self', rSrc: 'self', fellBack: false }
+                    : histSnap ? fillResolve(fund, { historical: true, consensus: histSnap.consensus || {} }) : fillResolve(s);
 
                 let pe = { down: '-', up: '-' }, ps = { down: '-', up: '-' };
-                if (dataValid) {
-                    if (eff.p && s.lowPE) { pe.down=((eff.p*s.lowPE/displayCap-1)*100).toFixed(2); pe.up=((eff.p*s.highPE-displayCap)/displayCap*100).toFixed(2); }
-                    if (eff.r && s.lowPS) { ps.down=((eff.r*s.lowPS/displayCap-1)*100).toFixed(2); ps.up=((eff.r*s.highPS-displayCap)/displayCap*100).toFixed(2); }
+                if (dataValid && !histOutOfPool) {
+                    if (eff.p && fund.lowPE) { pe.down=((eff.p*fund.lowPE/displayCap-1)*100).toFixed(2); pe.up=((eff.p*fund.highPE-displayCap)/displayCap*100).toFixed(2); }
+                    if (eff.r && fund.lowPS) { ps.down=((eff.r*fund.lowPS/displayCap-1)*100).toFixed(2); ps.up=((eff.r*fund.highPS-displayCap)/displayCap*100).toFixed(2); }
                 }
                 
                 if (historyCache[s.code] === undefined && valid) {
@@ -2583,10 +2735,17 @@
                     ? StockScore.trend(histSeries)
                     : StockScore.trend(historyCache[s.code], currentPrice);
                 const trend = renderTrendIcon(trendState);
-                const score = StockScore.calculate({ ...s, profit: eff.p, revenue: eff.r }, { cap:dataValid ? displayCap : null, trend:trendState });
+                let scoreNow;
+                if (historicalMode && historicalDateStr) {
+                    const parts = historicalDateStr.split('-').map(Number);
+                    scoreNow = new Date(parts[0], parts[1] - 1, parts[2]);
+                }
+                const score = StockScore.calculate({ ...fund, profit: eff.p, revenue: eff.r }, { cap:dataValid ? displayCap : null, trend:trendState, now: scoreNow });
                 const intervalChange = historicalMode ? getIntervalChangePct(histSeries, currentPrice) : null;
                 const pre = preMarketCache[getSecid(s.code)];
-                return { ...s, cap: displayCap, chg: displayChg, valid: dataValid, capShares, capUnit: capUnit(s.code), peRes:pe, psRes:ps, trend, score, intervalChange, reportDateInfo: getReportDateInfo(s.code), eff,
+                return { ...s, profit: fund.profit, revenue: fund.revenue, lowPE: fund.lowPE, highPE: fund.highPE, lowPS: fund.lowPS, highPS: fund.highPS,
+                    cap: displayCap, chg: displayChg, valid: dataValid, capShares, capUnit: capUnit(s.code), peRes:pe, psRes:ps, trend, score, intervalChange, reportDateInfo: getReportDateInfo(s.code), eff,
+                    histSnap, histOutOfPool,
                     prePct: (historicalMode || !pre || !Number.isFinite(pre.pct)) ? null : pre.pct };
             });
             
@@ -2776,14 +2935,18 @@
                 };
             };
             const devCell = (i) => {
-                const w = consensusData[i.code];
+                if (i.histOutOfPool) return `<td class="dev-cell"><span class="dev-tag lv-na" data-dev="所选日期当天该股不在股票池历史快照中">—</span></td>`;
+                const hsnap = (historicalMode && i.histSnap) ? i.histSnap : null;
+                const w = hsnap ? (hsnap.consensus ? hsnap.consensus[i.code] : null) : consensusData[i.code];
+                const snapMetaTxt = hsnap ? (hsnap.consensusMeta || '无历史快照') : (consensusMeta || '—');
+                const snapWindowTxt = hsnap ? (hsnap.consensusWindow || '') : consensusWindow;
                 // 这一格的净利与营收是不是你自己填的。取自券商一致预期的那一边没有「自填 vs 预期」可比。
                 const eff = i.eff || null;
                 const pSelf = !eff || eff.pSrc !== 'auto';
                 const rSelf = !eff || eff.rSrc !== 'auto';
                 // 两个字段都取自预期 → 自己跟自己比没有偏离可言，这一格留空
                 if (eff && !pSelf && !rSelf) return `<td class="dev-cell"></td>`;
-                if (!w) return `<td class="dev-cell"><span class="dev-tag lv-na" data-dev="未取到券商一致预期数据">—</span></td>`;
+                if (!w) return `<td class="dev-cell"><span class="dev-tag lv-na" data-dev="${hsnap ? '未取到该日券商一致预期历史快照' : '未取到券商一致预期数据'}">—</span></td>`;
                 if (w.lv === '无数据' || !w.y) return `<td class="dev-cell"><span class="dev-tag lv-na" data-dev="${esc(w.note || '无对照数据')}">—</span></td>`;
                 // 候选年度列表：新结构读 cands；旧结构回落到「另一候选年度」加更远年度，兼容缓存里的旧文件
                 const cands = (Array.isArray(w.cands) && w.cands.length) ? w.cands
@@ -2828,9 +2991,10 @@
                     ? '取自券商一致预期，与预期本身无偏离可比'
                     : (dev ? dev.text : '自填缺失，不可比');
                 const lines = [
-                    `偏离券商预期｜数据源 近半年券商研报均值　券商预期快照 ${consensusMeta || '—'}${consensusWindow ? '　窗口 ' + consensusWindow : ''}`,
+                    `偏离券商预期｜数据源 近半年券商研报均值　券商预期快照 ${snapMetaTxt}${snapWindowTxt ? '　窗口 ' + snapWindowTxt : ''}`,
+                    ...(hsnap ? [`历史快照：券商一致预期取自 ${hsnap.consensusAt ? fmtHistTime(hsnap.consensusAt) : '无记录'} 的提交，业绩与估值取自 ${fmtHistTime(hsnap.dataAt)} 的 data.json`] : []),
                     `自填口径 ${y}E（${manual ? '手动指定' : '自动判定'}）　偏离程度 ${lvShort}　${manual ? `算法判定 ${auto}E` : `年份判定 ${w.c}，按${w.jb || '净利'}`}`,
-                    `口径：以券商一致预期该年度值为基准，看自填值比预期高或低多少。自填值取池内当前录入，改动即时生效`
+                    `口径：以券商一致预期该年度值为基准，看自填值比预期高或低多少。自填值取池内${hsnap ? '该日历史快照' : '当前录入，改动即时生效'}`
                 ];
                 if (w.lv && w.lv !== '无数据' && lv && w.lv !== lv) {
                     lines.push(``, `等级提示：快照那一轮算作 ${w.lv}，按当前自填值现算为 ${lv}`);
@@ -2883,6 +3047,7 @@
             };
             // 券商预期单元格：显示覆盖机构家数，点击展开三年逐机构明细
             const bkCell = (i) => {
+                if (historicalMode) return `<td class="bk-cell"><span class="bk-tag bk-na" title="历史截面不展示当前券商明细快照；恢复最新数据后查看">—</span></td>`;
                 const n = bkCount(i.code);
                 if (!n) return `<td class="bk-cell"><span class="bk-tag bk-na" title="暂无该标的的机构盈利预测明细">—</span></td>`;
                 return `<td class="bk-cell"><span class="bk-tag" data-bkcode="${i.code}" title="点击查看各券商对营收与归母净利润的逐年预测，含研报发布日期">${n} 家</span></td>`;
@@ -2958,7 +3123,13 @@
                 `趋势：${({up:'上涨',sideways:'震荡',down:'下跌'})[s.trend] || '数据不足'}`,
                 `预测日期：${s.updatedAt || '无记录'}\n置信系数：≤2个月1，＞2至4个月0.7，＞4至6个月0.5，＞6个月0；日期缺失或异常取0。仅调整估值分。`,
                 '上行100%满分；赔率4倍满分；无上行空间计0。',
-                historicalMode ? '当前为历史截面：使用截面价格和趋势、现有业绩预测，置信系数按今天计算。' : ''
+                historicalMode
+                    ? (stock.histOutOfPool
+                        ? `当前为历史截面：${historicalDateStr} 当天该股不在股票池历史快照中，没有当时的业绩预测与估值区间。`
+                        : stock.histSnap
+                            ? `当前为历史截面：价格/趋势按 ${historicalDateStr} 计算；业绩预测、估值区间取自 ${fmtHistTime(stock.histSnap.dataAt)} 保存的 data.json${stock.histSnap.consensusAt ? '（券商一致预期取自 ' + fmtHistTime(stock.histSnap.consensusAt) + ' 的快照）' : ''}；置信系数按 ${historicalDateStr} 计算。`
+                            : `当前为历史截面：未取到 ${historicalDateStr} 当天的业绩/估值，仍使用当前最新预测与估值，结果不代表当天。`)
+                    : ''
             ].filter(Boolean).join('\n\n');
             document.getElementById('score-modal').style.display = 'flex';
             document.querySelector('#score-modal .close-btn').focus();
@@ -3380,7 +3551,9 @@
 
         checkUnsavedStatus();
         renderTagPicker();
-        updateTable();
+        // 首次渲染放到微任务：页面下方自动生成的 VAL_AUTO / VAL_DIAG 声明还在后面，
+        // 本机已有缓存数据时直接 updateTable() 会在 renderTable 里撞上 TDZ（Cannot access 'VAL_AUTO' before initialization）。
+        queueMicrotask(() => updateTable());
         // 业绩预测偏离数据独立于股票池同步，取到后在原地重绘一次（不再拉行情）
         loadConsensus().then(ok => { if (ok && stocks.length) updateTable(true); });
         // 机构盈利预测明细同样独立于股票池同步，取到后原地重绘一次
@@ -3661,6 +3834,12 @@
             const hi = k === 'pe' ? i.highPE : i.highPS;
             const txt = (lo || '-') + '~' + (hi || '-');
             const nm = k === 'pe' ? 'PE ' : 'PS ';
+            if (i.histOutOfPool) {
+                return '<td class="val-plain" title="所选日期当天该股不在股票池历史快照中，没有当时的估值区间">-</td>';
+            }
+            if (historicalMode && i.histSnap) {
+                return '<td class="val-plain" title="' + nm + txt + '　取自 ' + fmtHistTime(i.histSnap.dataAt) + ' 保存的 data.json 合理区间（历史快照，只读）">' + txt + '</td>';
+            }
             if ((VAL_AUTO[i.code] || '').indexOf(k) < 0) {
                 return '<td class="val-plain" title="' + nm + txt
                      + '　你自己填的区间，程序没有改动">' + txt + '</td>';
