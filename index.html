@@ -2774,10 +2774,28 @@
                     scoreNow = new Date(parts[0], parts[1] - 1, parts[2]);
                 }
                 const score = StockScore.calculate({ ...fund, profit: eff.p, revenue: eff.r }, { cap:dataValid ? displayCap : null, trend:trendState, now: scoreNow });
+                // 历史截面悬停对比：按当前最新口径（最新生效业绩/一致预期、最新估值区间、最新市值）
+                // 重新算一遍同方向的上下行空间，供悬停时与历史快照值对照。
+                let latestPeRes = null, latestPsRes = null;
+                if (historicalMode) {
+                    latestPeRes = { down: '-', up: '-' };
+                    latestPsRes = { down: '-', up: '-' };
+                    const curEff = fillResolve(s);
+                    if (valid && cap > 0) {
+                        if (curEff.p && s.lowPE && s.highPE) {
+                            latestPeRes.down = ((curEff.p * s.lowPE / cap - 1) * 100).toFixed(2);
+                            latestPeRes.up = ((curEff.p * s.highPE - cap) / cap * 100).toFixed(2);
+                        }
+                        if (curEff.r && s.lowPS && s.highPS) {
+                            latestPsRes.down = ((curEff.r * s.lowPS / cap - 1) * 100).toFixed(2);
+                            latestPsRes.up = ((curEff.r * s.highPS - cap) / cap * 100).toFixed(2);
+                        }
+                    }
+                }
                 const intervalChange = historicalMode ? getIntervalChangePct(histSeries, currentPrice) : null;
                 const pre = preMarketCache[getSecid(s.code)];
                 return { ...s, profit: fund.profit, revenue: fund.revenue, lowPE: fund.lowPE, highPE: fund.highPE, lowPS: fund.lowPS, highPS: fund.highPS,
-                    cap: displayCap, chg: displayChg, valid: dataValid, capShares, capUnit: capUnit(s.code), peRes:pe, psRes:ps, trend, score, intervalChange, reportDateInfo: getReportDateInfo(s.code), eff,
+                    cap: displayCap, chg: displayChg, valid: dataValid, capShares, capUnit: capUnit(s.code), peRes:pe, psRes:ps, latestPeRes, latestPsRes, trend, score, intervalChange, reportDateInfo: getReportDateInfo(s.code), eff,
                     histSnap, histOutOfPool,
                     prePct: (historicalMode || !pre || !Number.isFinite(pre.pct)) ? null : pre.pct };
             });
@@ -3114,6 +3132,21 @@
             if(rows.length===0) html+=`<tr><td colspan="${15 + (historicalMode?1:0) + ['code','tags','pre','cap','report','update','action'].filter(k=>viewSettings['show'+k.charAt(0).toUpperCase()+k.slice(1)]).length}" style="text-align:center;padding:20px;color:#ccc">无数据</td></tr>`;
             else rows.forEach((i, rowIndex) => {
                 const p = (v) => `<span style="color:${parseFloat(v)>=0?'#d32f2f':'#2e7d32'};font-weight:${Math.abs(v)>30?'800':'bold'}">${v==='-'?'-':v+'%'}</span>`;
+                // 上下行空间单元格：历史模式悬停时同时给出当前最新口径的同方向空间，便于对照。
+                const spaceCell = (s, kind, dir) => {
+                    const res = kind === 'pe' ? s.peRes : s.psRes;
+                    const val = res[dir];
+                    if (!historicalMode) return `<td>${p(val)}</td>`;
+                    const latest = (kind === 'pe' ? s.latestPeRes : s.latestPsRes) || {};
+                    const fmt = (v) => (v === null || v === undefined || v === '' || v === '-') ? '—'
+                        : (Number(v) > 0 ? '+' : '') + Number(v).toFixed(2) + '%';
+                    const name = (kind === 'pe' ? 'PE' : 'PS') + (dir === 'down' ? ' 下行空间' : ' 上行空间');
+                    const histLine = s.histOutOfPool
+                        ? '当天不在股票池，无历史值'
+                        : `历史 ${historicalDateStr}：${fmt(val)}`;
+                    const title = `${name}\n${histLine}\n最新：${fmt(latest[dir])}`;
+                    return `<td class="space-hist" title="${title}">${p(val)}</td>`;
+                };
                 const u = i.logs?.[0]?.date ? `<span style="font-size:11px;color:#666;display:block;line-height:1.2">${i.logs[0].date.split(' ')[0]}<br><span style="color:#999;font-size:10px">${i.logs[0].date.split(' ')[1] || ''}</span></span>` : '-';
                 
                 html += `<tr class="${selectedCodes.has(i.code)?'row-selected':''}">
@@ -3126,8 +3159,8 @@
                     ${historicalMode ? `<td class="interval-change" style="font-weight:bold;color:${i.intervalChange === null ? '#888' : i.intervalChange >= 0 ? '#d32f2f' : '#2e7d32'}">${i.intervalChange === null ? '—' : (Math.round(i.intervalChange * 100) / 100).toFixed(2) + '%'}</td>` : ''}
                     <td class="${show('cap')}" style="font-family:monospace" title="${esc(capTip(i))}">${i.cap?i.cap.toFixed(2):'-'}</td>
                     <td class="${show('report')}">${formatReportDateCell(i.reportDateInfo)}</td>
-                    ${fillCell(i,'p')}${valCell(i,'pe')}<td>${p(i.peRes.down)}</td><td>${p(i.peRes.up)}</td>
-                    ${fillCell(i,'r')}${valCell(i,'ps')}<td>${p(i.psRes.down)}</td><td>${p(i.psRes.up)}</td>
+                    ${fillCell(i,'p')}${valCell(i,'pe')}${spaceCell(i,'pe','down')}${spaceCell(i,'pe','up')}
+                    ${fillCell(i,'r')}${valCell(i,'ps')}${spaceCell(i,'ps','down')}${spaceCell(i,'ps','up')}
                     <td class="${show('update')}">${u}</td>
                     ${devCell(i)}
                     ${bkCell(i)}

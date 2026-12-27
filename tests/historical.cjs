@@ -134,6 +134,16 @@ const currentConsensus = { updatedAt: '2026-12-21', window: { days: 180 }, items
         assert.match(await row.locator('.fill-cell').first().getAttribute('title'), /最新 10/);
         assert.match(await row.locator('td.val-plain').first().getAttribute('title'), /最新 10~20/);
 
+        // Up/down space hover: historical value vs latest-caliber value for the same direction.
+        const spaceTitles = await rowA.locator('td.space-hist').evaluateAll(els => els.map(e => e.getAttribute('title')));
+        assert.deepEqual(spaceTitles, [
+            'PE 下行空间\n历史 2026-08-01：-60.00%\n最新：0.00%',
+            'PE 上行空间\n历史 2026-08-01：+50.00%\n最新：+100.00%',
+            'PS 下行空间\n历史 2026-08-01：-90.00%\n最新：-60.00%',
+            'PS 上行空间\n历史 2026-08-01：-70.00%\n最新：-40.00%',
+        ]);
+        assert.match(await row.locator('td.space-hist').first().getAttribute('title'), /当天不在股票池，无历史值\n最新：/);
+
         // Cached snapshot: a second call does not hit GitHub again.
         const readsBefore = commitReads;
         await page.evaluate(() => loadHistoricalSnapshot('2026-08-01'));
@@ -147,6 +157,7 @@ const currentConsensus = { updatedAt: '2026-12-21', window: { days: 180 }, items
         assert.equal(latest.find(s => s.code === '105.TEST').out, false);
         assert.equal(latest.every(s => s.score !== null), true);
         assert.equal(await page.locator('#hist-banner').isVisible(), false);
+        assert.equal(await page.locator('td.space-hist').count(), 0);
 
         assert.deepEqual(errors, []);
         console.log('PASS: historical cross-section restores dated forecast/valuation snapshot (data.json + consensus), confidence uses cross-section date, out-of-pool handling, reset.');
