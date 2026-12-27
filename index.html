@@ -1399,13 +1399,45 @@
             return (raw === undefined || raw === null || raw === '') ? '-' : raw;
         };
 
+        // 历史截面悬停用：当前（最新）净利/营收与合理估值区间。取的是页面此刻的生效口径：
+        // 净利/营收按最新 fill 来源（年份取当下券商一致预期），便于与历史快照直接对照。
+        const latestStockByCode = (code) => stocks.find((x) => x.code === code) || null;
+        const latestFillBrief = (code, kind, histShown) => {
+            const cur = latestStockByCode(code);
+            if (!cur) return null;
+            const eff = fillResolve(cur);
+            const shown = fillShown({ ...cur, eff }, kind);
+            const src = kind === 'p' ? eff.pSrc : eff.rSrc;
+            const h = Number(histShown), l = Number(shown);
+            const pct = histShown !== null && histShown !== undefined && histShown !== '-'
+                && shown !== '-' && Number.isFinite(h) && Number.isFinite(l) && h !== 0
+                ? (l / h - 1) * 100 : null;
+            return { shown, src, year: eff.year, pct };
+        };
+        const fillBriefLine = (brief, prefix) => {
+            if (!brief) return '该股现在已不在股票池';
+            let line = `${prefix} ${brief.shown}` + (brief.src === 'auto' ? `（${brief.year}E 券商一致预期）` : '');
+            if (brief.pct !== null) {
+                line += Math.abs(brief.pct) < 0.05 ? '（较当时持平）'
+                    : `（较当时 ${brief.pct >= 0 ? '+' : ''}${brief.pct.toFixed(1)}%）`;
+            }
+            return line;
+        };
+        const latestRangeBrief = (code, k) => {
+            const cur = latestStockByCode(code);
+            if (!cur) return null;
+            const lo = k === 'pe' ? cur.lowPE : cur.lowPS;
+            const hi = k === 'pe' ? cur.highPE : cur.highPS;
+            return (lo || '-') + '~' + (hi || '-');
+        };
+
         // 净利/营收单元格。取自券商一致预期的一律素面——与别的列长得一样，
         // 才表示「这一格没有你的加工」；只有你自己填的格子在下拉框打开时才上淡黄底。
         // 两种格子都可以点，点开来源菜单单独指定这一只。
         function fillCell(i, kind) {
             const shown = fillShown(i, kind);
             if (i.histOutOfPool) {
-                return `<td class="fill-cell" title="所选日期当天（${historicalDateStr}）该股不在股票池历史快照中，没有当时的业绩预测">—</td>`;
+                return `<td class="fill-cell" title="所选日期当天（${historicalDateStr}）该股不在股票池历史快照中，没有当时的业绩预测\n${fillBriefLine(latestFillBrief(i.code, kind, null), '最新')}">—</td>`;
             }
             if (historicalMode && i.histSnap) {
                 const kindName = kind === 'p' ? '归母净利润' : '营业收入';
@@ -1413,7 +1445,8 @@
                 const srcTxt = isAuto
                     ? `取自券商一致预期 ${i.eff.year}E 的历史快照`
                     : `取自 ${fmtHistTime(i.histSnap.dataAt)} 保存的 data.json`;
-                return `<td class="fill-cell" title="${kindName} ${shown}：${srcTxt}（历史快照，只读）">${shown}</td>`;
+                const latestLine = fillBriefLine(latestFillBrief(i.code, kind, shown), '最新');
+                return `<td class="fill-cell" title="${kindName} ${shown}：${srcTxt}（历史快照，只读）\n${latestLine}">${shown}</td>`;
             }
             const e = i.eff || null;
             const src = e ? (kind === 'p' ? e.pSrc : e.rSrc) : 'self';
@@ -3835,10 +3868,15 @@
             const txt = (lo || '-') + '~' + (hi || '-');
             const nm = k === 'pe' ? 'PE ' : 'PS ';
             if (i.histOutOfPool) {
-                return '<td class="val-plain" title="所选日期当天该股不在股票池历史快照中，没有当时的估值区间">-</td>';
+                const latest = latestRangeBrief(i.code, k);
+                return '<td class="val-plain" title="所选日期当天该股不在股票池历史快照中，没有当时的估值区间\n'
+                    + (latest ? '最新 ' + latest : '该股现在已不在股票池') + '">-</td>';
             }
             if (historicalMode && i.histSnap) {
-                return '<td class="val-plain" title="' + nm + txt + '　取自 ' + fmtHistTime(i.histSnap.dataAt) + ' 保存的 data.json 合理区间（历史快照，只读）">' + txt + '</td>';
+                const latest = latestRangeBrief(i.code, k);
+                return '<td class="val-plain" title="' + nm + txt + '　取自 ' + fmtHistTime(i.histSnap.dataAt)
+                    + ' 保存的 data.json 合理区间（历史快照，只读）\n'
+                    + (latest ? '最新 ' + latest : '该股现在已不在股票池') + '">' + txt + '</td>';
             }
             if ((VAL_AUTO[i.code] || '').indexOf(k) < 0) {
                 return '<td class="val-plain" title="' + nm + txt

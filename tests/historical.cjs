@@ -71,6 +71,7 @@ const currentConsensus = { updatedAt: '2026-12-21', window: { days: 180 }, items
         await page.goto('http://history.test/');
         await page.waitForSelector('.row-checkbox');
         await page.waitForFunction(() => stocks.length === 3 && currentVisibleStocks.length === 3);
+        await page.waitForFunction(() => consensusData && consensusData['116.00700']);
 
         // Snapshot loader resolves the last save on/ before the selected day (Beijing time).
         const snap = await page.evaluate(() => loadHistoricalSnapshot('2026-08-01'));
@@ -123,6 +124,15 @@ const currentConsensus = { updatedAt: '2026-12-21', window: { days: 180 }, items
         // Out-of-pool row displays dash for forecast.
         const row = page.locator('#result tbody tr', { hasText: '105.TEST' });
         assert.match(await row.locator('.fill-cell').first().textContent(), /—/);
+
+        // Hover titles show the latest value alongside the historical snapshot value.
+        const rowA = page.locator('#result tbody tr', { hasText: '示例A' });
+        assert.match(await rowA.locator('.fill-cell').first().getAttribute('title'), /最新 10（较当时 \+100\.0%）/);
+        assert.match(await rowA.locator('td.val-plain').first().getAttribute('title'), /最新 10~20/);
+        const rowHK = page.locator('#result tbody tr', { hasText: '示例港股' });
+        assert.match(await rowHK.locator('.fill-cell').first().getAttribute('title'), /最新 999（2027E 券商一致预期）/);
+        assert.match(await row.locator('.fill-cell').first().getAttribute('title'), /最新 10/);
+        assert.match(await row.locator('td.val-plain').first().getAttribute('title'), /最新 10~20/);
 
         // Cached snapshot: a second call does not hit GitHub again.
         const readsBefore = commitReads;
