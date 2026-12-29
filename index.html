@@ -1812,6 +1812,49 @@
             });
         }
 
+        // 腾讯实时港股快照。腾讯免费行情 qt.gtimg.cn 的港股延迟约 15 分钟
+        // （2026-12-29 09:39 实测 qt.gtimg.cn 的港股时间还停在 09:15，而这个接口的 qt 已是 09:39:05），
+        // A 股/美股直接走 qt.gtimg.cn 即可。这个接口一次只接受单只代码，所以每只单独用 _var 做 JSONP；
+        // qt 数组与 qt.gtimg.cn 同一套下标（3 现价、30 时间、32 涨跌幅、45 总市值亿），复用 parseTencentQuote。
+        let hkRealtimeSeq = 0;
+        function fetchTencentHkRealtime(stock) {
+            return new Promise(resolve => {
+                const symbol = getTencentSymbol(stock);
+                const varName = '__hkrt_' + (++hkRealtimeSeq) + '_' + Date.now();
+                const script = document.createElement('script');
+                const cleanup = () => { clearTimeout(timer); script.remove(); try { delete window[varName]; } catch (e) { window[varName] = undefined; } };
+                const timer = setTimeout(() => { cleanup(); resolve(null); }, 5000);
+                script.onload = () => {
+                    const qt = window[varName]?.data?.[symbol]?.qt?.[symbol];
+                    let quote = Array.isArray(qt) ? parseTencentQuote(qt.join('~'), stock) : null;
+                    if (quote) quote.source = '腾讯实时';
+                    cleanup(); resolve(quote);
+                };
+                script.onerror = () => { cleanup(); resolve(null); };
+                script.referrerPolicy = 'no-referrer';
+                script.src = 'https://web.ifzq.gtimg.cn/appstock/app/minute/query?code=' + encodeURIComponent(symbol) + '&_var=' + varName + '&_=' + Date.now();
+                document.head.appendChild(script);
+            });
+        }
+
+        // 东方财富批量报价，用作腾讯失败时的补充。字段 f2 现价、f3 涨跌幅、f20 总市值（上市地币种）。
+        async function fetchEastmoneyBatch(batch) {
+            const url = `https://push2.eastmoney.com/api/qt/ulist.np/get?secids=${batch.map(s => getSecid(s.code)).join(',')}&fields=f12,f13,f2,f3,f20&invt=2&fltt=2&_=${Date.now()}`;
+            let json = await apiFetch(url, 'cb', 'MarketAPI', 1, 3000);
+            if (!json?.data?.diff) json = await apiFetch(`https://stock-proxy.dlezywj.workers.dev/?${encodeURIComponent(url)}`, null, 'MarketAPI-Proxy', 1, 3000);
+            const diff = json?.data?.diff || [];
+            const quotes = new Map();
+            (Array.isArray(diff) ? diff : Object.values(diff)).forEach(quote => {
+                if (!validMarketQuote(quote)) return;
+                const stock = batch.find(s => {
+                    const secid = getSecid(s.code);
+                    return quote.f13 != null ? secid === `${quote.f13}.${quote.f12}` : secid.slice(secid.indexOf('.') + 1) === quote.f12;
+                });
+                if (stock) quotes.set(getSecid(stock.code), {...quote, source: '东方财富', fetchedAt: Date.now()});
+            });
+            return quotes;
+        }
+
         async function refreshMarketQuotes() {
             if (quoteRefreshPromise) return quoteRefreshPromise;
             const snapshot = stocks.slice();
@@ -1831,34 +1874,40 @@
                     setQuoteStatus(`行情刷新中（${fresh.size}/${snapshot.length}）`);
                     updateTable(true);
                 };
+                // A 股、美股走腾讯 qt.gtimg.cn（实时）；港股走腾讯 ifzq 实时快照——
+                // 前者港股延迟约 15 分钟，直接当最新价会让港股的涨跌幅、市值、估值空间整体慢 15 分钟（腾讯控股最明显）。
+                const isHkStock = (stock) => getSecid(stock.code).startsWith('116.');
+                const hkStocks = snapshot.filter(isHkStock);
+                const otherStocks = snapshot.filter(s => !isHkStock(s));
                 // Small batches, at most three concurrent requests; refresh never overlaps itself.
                 let next = 0;
-                await Promise.all(Array.from({length: Math.min(3, Math.ceil(snapshot.length / 40))}, async () => {
-                    while (next < snapshot.length) {
-                        const batch = snapshot.slice(next, next += 40);
+                await Promise.all(Array.from({length: Math.min(3, Math.ceil(otherStocks.length / 40))}, async () => {
+                    while (next < otherStocks.length) {
+                        const batch = otherStocks.slice(next, next += 40);
                         accept(await fetchTencentBatch(batch));
                     }
                 }));
-                // Check THIS refresh's results, not the old cache. Also fill partial responses.
-                const missing = snapshot.filter(stock => !fresh.has(getSecid(stock.code)));
+                // 港股：逐只走 ifzq 实时快照，最多 4 并发
+                let hkNext = 0;
+                await Promise.all(Array.from({length: Math.min(4, hkStocks.length)}, async () => {
+                    while (hkNext < hkStocks.length) {
+                        const stock = hkStocks[hkNext++];
+                        const quote = await fetchTencentHkRealtime(stock);
+                        if (quote) accept(new Map([[getSecid(stock.code), quote]]));
+                    }
+                }));
+                // 港股：ifzq 没取到（停牌、代码不被支持、网络异常）再退回腾讯 qt.gtimg.cn，滞后也比空着强
+                const hkMissing = hkStocks.filter(stock => !fresh.has(getSecid(stock.code)));
+                for (let i = 0; i < hkMissing.length; i += 40) {
+                    accept(await fetchTencentBatch(hkMissing.slice(i, i + 40)));
+                }
+                // 检查本轮结果，只补本轮没取到的（A 股/美股腾讯失败 → 东财补）
+                const missing = otherStocks.filter(stock => !fresh.has(getSecid(stock.code)));
                 let fallbackNext = 0;
                 await Promise.all(Array.from({length: Math.min(3, Math.ceil(missing.length / 50))}, async () => {
                   while (fallbackNext < missing.length) {
                     const batch = missing.slice(fallbackNext, fallbackNext += 50);
-                    const url = `https://push2.eastmoney.com/api/qt/ulist.np/get?secids=${batch.map(s => getSecid(s.code)).join(',')}&fields=f12,f13,f2,f3,f20&invt=2&fltt=2&_=${Date.now()}`;
-                    let json = await apiFetch(url, 'cb', 'MarketAPI', 1, 3000);
-                    if (!json?.data?.diff) json = await apiFetch(`https://stock-proxy.dlezywj.workers.dev/?${encodeURIComponent(url)}`, null, 'MarketAPI-Proxy', 1, 3000);
-                    const diff = json?.data?.diff || [];
-                    const quotes = new Map();
-                    (Array.isArray(diff) ? diff : Object.values(diff)).forEach(quote => {
-                        if (!validMarketQuote(quote)) return;
-                        const stock = batch.find(s => {
-                            const secid = getSecid(s.code);
-                            return quote.f13 != null ? secid === `${quote.f13}.${quote.f12}` : secid.slice(secid.indexOf('.') + 1) === quote.f12;
-                        });
-                        if (stock) quotes.set(getSecid(stock.code), {...quote, source: '东方财富', fetchedAt: Date.now()});
-                    });
-                    accept(quotes);
+                    accept(await fetchEastmoneyBatch(batch));
                   }
                 }));
                 const failed = snapshot.length - fresh.size;

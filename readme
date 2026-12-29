@@ -70,6 +70,11 @@ Score 动态计算，不写入 data.json；forecastUpdatedAt 随股票数据同�
 历史截面模式下该列留空；点表头可按盘前涨跌幅排序。
 
 市值列的算法与币种
+行情来源：A股、美股走腾讯 qt.gtimg.cn（实时）；港股走腾讯 web.ifzq.gtimg.cn 的分时接口取实时快照
+（qt 字段口径同 qt.gtimg.cn，逐只 _var JSONP）。原因：qt.gtimg.cn 免费行情的港股延迟约 15 分钟
+（2026-12-29 09:39 实测其港股时间还停在 09:15，而 ifzq 已是 09:39:05），直接当最新价会让港股的
+涨跌幅、市值、估值空间整体慢 15 分钟（腾讯控股最明显）。ifzq 取不到时退回 qt.gtimg.cn；腾讯取不到的
+标的再用东方财富补。
 市值 = 实时价 × 总股本，随「▶ 开启」与「涨跌」列同拍刷新。
 A股、港股直接取行情源自带的总市值字段（腾讯 field 45），该字段与交易所股本一致。
 美股例外：腾讯的美股总市值用的是它自己的股本快照，遇到增发会滞后（美光 2026-11-18 已发行普通股
@@ -83,6 +88,7 @@ sharesout（与 Wind、东财同口径），缓存到本机 stock_sys_shares，�
 安装 Chrome 和 playwright 后运行：node tests/watchlists.cjs
 可通过 PLAYWRIGHT_MODULE 指定已有 playwright 的模块路径。
 纯评分公式检查：node --test tests/score.cjs
+港股实时行情检查：node tests/hk-quotes.cjs
 
 Score 策略回测
 首页顶部点击「策略回测」，进入 backtest.html；与股票池共用 GitHub 设置。

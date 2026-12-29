@@ -48,6 +48,12 @@ const currentConsensus = { updatedAt: '2026-12-21', window: { days: 180 }, items
                 if (u.includes('/contents/')) return route.fulfill({ json: { sha: 'main', content: b64({ items: {} }) } });
                 return route.fulfill({ json: {} });
             }
+            if (u.includes('web.ifzq.gtimg.cn')) {
+                const params = new URL(u).searchParams, varName = params.get('_var'), symbol = params.get('code');
+                const f = new Array(50).fill(''); f[3] = '20'; f[30] = '2026/12/29 10:00:00'; f[32] = '1'; f[45] = '10';
+                const data = { code: 0, data: { [symbol]: { qt: { [symbol]: f } } } };
+                return route.fulfill({ contentType: 'application/javascript', body: `window[${JSON.stringify(varName)}]=${JSON.stringify(data)};` });
+            }
             if (u.includes('ulist.np')) {
                 const quotes = ['000001', '00700', 'TEST'].map(f12 => ({ f12, f2: 20, f20: 1e10, f3: 1 }));
                 const data = { data: { diff: quotes } };
