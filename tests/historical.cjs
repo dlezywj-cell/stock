@@ -115,10 +115,21 @@ const currentConsensus = { updatedAt: '2026-12-21', window: { days: 180 }, items
         assert.equal(hk.effP, 100);
         assert.equal(hk.effPSrc, 'auto');
         assert.equal(hk.effYear, '2027');
+        // 2026-12-29：当天不在股票池的标的（如今天才新增的股票）不再空着，改用当前最新录入的业绩/估值；
+        // 价格与趋势仍按当天，置信系数按所选日期算（预测日期晚于所选日期 → 0）
         const us = hist.find(s => s.code === '105.TEST');
         assert.equal(us.out, true);
-        assert.equal(us.effP, null);
-        assert.equal(us.score, null);
+        assert.equal(us.effP, 10);
+        assert.equal(us.effPSrc, 'self');
+        assert.equal(us.profit, 10);
+        assert.equal(us.revenue, 20);
+        assert.equal(us.lowPE, 10);
+        assert.equal(us.highPE, 20);
+        assert.notEqual(us.peDown, '-');
+        assert.notEqual(us.peUp, '-');
+        assert.notEqual(us.psUp, '-');
+        assert.equal(us.conf, 0);
+        assert.equal(us.score, 40);
 
         // Historical snapshot cells are read-only (no edit handlers) and banner explains the source.
         assert.equal(await page.locator('#result [data-fillcode]').count(), 0);
@@ -127,9 +138,12 @@ const currentConsensus = { updatedAt: '2026-12-21', window: { days: 180 }, items
         const banner = await page.locator('#hist-banner-fund').textContent();
         assert.match(banner, /保存版本/);
         assert.match(banner, /2 只/);
-        // Out-of-pool row displays dash for forecast.
+        // Out-of-pool row shows today's entered numbers (read-only), not a dash.
         const row = page.locator('#result tbody tr', { hasText: '105.TEST' });
-        assert.match(await row.locator('.fill-cell').first().textContent(), /—/);
+        assert.equal((await row.locator('.fill-cell').first().textContent()).trim(), '10');
+        assert.equal((await row.locator('.fill-cell').nth(1).textContent()).trim(), '20');
+        assert.match(await row.locator('.fill-cell').first().getAttribute('title'), /不在股票池历史快照中，改用取自当前最新录入（data\.json）（非当天数据，只读）/);
+        assert.equal(await row.locator('.fill-cell[data-fillcode]').count(), 0);
 
         // Hover titles show the latest value alongside the historical snapshot value.
         const rowA = page.locator('#result tbody tr', { hasText: '示例A' });
@@ -137,8 +151,9 @@ const currentConsensus = { updatedAt: '2026-12-21', window: { days: 180 }, items
         assert.match(await rowA.locator('td.val-plain').first().getAttribute('title'), /最新 10~20/);
         const rowHK = page.locator('#result tbody tr', { hasText: '示例港股' });
         assert.match(await rowHK.locator('.fill-cell').first().getAttribute('title'), /最新 999（2027E 券商一致预期）/);
-        assert.match(await row.locator('.fill-cell').first().getAttribute('title'), /最新 10/);
-        assert.match(await row.locator('td.val-plain').first().getAttribute('title'), /最新 10~20/);
+        assert.equal((await row.locator('td.val-plain').first().textContent()).trim(), '10~20');
+        assert.match(await row.locator('td.val-plain').first().getAttribute('title'), /PE 10~20　所选日期当天该股不在股票池历史快照中，改用当前最新录入的估值区间（非当天数据，只读）/);
+        assert.equal((await row.locator('td.val-plain').nth(1).textContent()).trim(), '2~3');
 
         // Up/down space hover: historical value vs latest-caliber value for the same direction.
         const spaceTitles = await rowA.locator('td.space-hist').evaluateAll(els => els.map(e => e.getAttribute('title')));
@@ -148,7 +163,12 @@ const currentConsensus = { updatedAt: '2026-12-21', window: { days: 180 }, items
             'PS 下行空间\n历史 2026-08-01：-90.00%\n最新：-60.00%',
             'PS 上行空间\n历史 2026-08-01：-70.00%\n最新：-40.00%',
         ]);
-        assert.match(await row.locator('td.space-hist').first().getAttribute('title'), /当天不在股票池，无历史值\n最新：/);
+        const usTitles = await row.locator('td.space-hist').evaluateAll(els => els.map(e => e.getAttribute('title')));
+        for (const t of usTitles) assert.match(t, /^\w+ [下上]行空间\n历史 2026-08-01（当天不在股票池，业绩\/估值用当前最新录入）：[-+]?\d+\.\d\d%\n最新：[-+]?\d+\.\d\d%$/);
+        // 当天不在池的标的：偏离列用当前一致预期对照（此处当前 consensus 只有 116.00700，故显示无数据）
+        assert.equal(await row.locator('.dev-cell .dev-tag.lv-na').count(), 1);
+        // banner 说明回退口径
+        assert.match(banner, /当时不在股票池的标的改用当前最新录入的业绩与估值/);
 
         // Cached snapshot: a second call does not hit GitHub again.
         const readsBefore = commitReads;

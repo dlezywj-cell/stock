@@ -1432,7 +1432,14 @@
         function fillCell(i, kind) {
             const shown = fillShown(i, kind);
             if (i.histOutOfPool) {
-                return `<td class="fill-cell" title="所选日期当天（${historicalDateStr}）该股不在股票池历史快照中，没有当时的业绩预测\n${fillBriefLine(latestFillBrief(i.code, kind, null), '最新')}">—</td>`;
+                // 当天快照里没有这只：用当前最新录入的业绩，不空着（只读，不可编辑）
+                const kindName = kind === 'p' ? '归母净利润' : '营业收入';
+                const eff0 = i.eff || null;
+                const isAuto0 = !!(eff0 && (kind === 'p' ? eff0.pSrc : eff0.rSrc) === 'auto');
+                const srcTxt = isAuto0
+                    ? `取自券商一致预期 ${eff0.year}E 的当前数据`
+                    : '取自当前最新录入（data.json）';
+                return `<td class="fill-cell" title="${kindName} ${shown}：所选日期当天（${historicalDateStr}）该股不在股票池历史快照中，改用${srcTxt}（非当天数据，只读）">${shown}</td>`;
             }
             if (historicalMode && i.histSnap) {
                 const kindName = kind === 'p' ? '归母净利润' : '营业收入';
@@ -2574,7 +2581,7 @@
                     if (snap && snap.ok) {
                         const n = Object.keys(snap.byCode).length;
                         const consTxt = snap.consensusAt ? `；券商一致预期取自 ${fmtHistTime(snap.consensusAt)}` : '；无当日券商一致预期快照';
-                        bannerFund.textContent = `业绩预测、估值区间与置信系数按当天保存版本还原（data.json ${fmtHistTime(snap.dataAt)}｜${n} 只｜${String(snap.dataSha).slice(0, 7)}${consTxt}）；当时不在股票池的标的显示「—」`;
+                        bannerFund.textContent = `业绩预测、估值区间与置信系数按当天保存版本还原（data.json ${fmtHistTime(snap.dataAt)}｜${n} 只｜${String(snap.dataSha).slice(0, 7)}${consTxt}）；当时不在股票池的标的改用当前最新录入的业绩与估值（价格与趋势仍按当天）`;
                         bannerFund.style.color = '';
                         bannerFund.style.fontWeight = '';
                         banner.style.background = '#fff3cd';
@@ -2786,6 +2793,7 @@
                 // 当天不在股票池的标的没有当时预测，按「无预测」处理（不拿后来录入的值倒填）。
                 const histSnap = historicalMode && historicalSnapshot && historicalSnapshot.ok ? historicalSnapshot : null;
                 const histStk = histSnap ? histSnap.byCode[s.code] : null;
+                // 当天快照里没有这只（如今天才新增的股票）：不空着，改用当前最新录入的业绩/估值（价格与趋势仍按当天）
                 const histOutOfPool = !!(histSnap && !histStk);
                 const fund = histStk
                     ? { ...s, profit: histStk.profit, revenue: histStk.revenue, lowPE: histStk.lowPE, highPE: histStk.highPE,
@@ -2793,12 +2801,13 @@
                     : s;
 
                 // 净利与营收的生效值：可能是自填，也可能来自券商一致预期，逐字段判定
-                const eff = histOutOfPool
-                    ? { mode: 'self', year: '', pinned: false, p: null, r: null, pSrc: 'self', rSrc: 'self', fellBack: false }
-                    : histSnap ? fillResolve(fund, { historical: true, consensus: histSnap.consensus || {} }) : fillResolve(s);
+                // 当天快照有这只 → 用当天快照 + 当天一致预期；当天不在池中（或没取到快照）→ 用当前最新口径
+                const eff = (histSnap && histStk)
+                    ? fillResolve(fund, { historical: true, consensus: histSnap.consensus || {} })
+                    : fillResolve(s);
 
                 let pe = { down: '-', up: '-' }, ps = { down: '-', up: '-' };
-                if (dataValid && !histOutOfPool) {
+                if (dataValid) {
                     if (eff.p && fund.lowPE) { pe.down=((eff.p*fund.lowPE/displayCap-1)*100).toFixed(2); pe.up=((eff.p*fund.highPE-displayCap)/displayCap*100).toFixed(2); }
                     if (eff.r && fund.lowPS) { ps.down=((eff.r*fund.lowPS/displayCap-1)*100).toFixed(2); ps.up=((eff.r*fund.highPS-displayCap)/displayCap*100).toFixed(2); }
                 }
@@ -3030,8 +3039,8 @@
                 };
             };
             const devCell = (i) => {
-                if (i.histOutOfPool) return `<td class="dev-cell"><span class="dev-tag lv-na" data-dev="所选日期当天该股不在股票池历史快照中">—</span></td>`;
-                const hsnap = (historicalMode && i.histSnap) ? i.histSnap : null;
+                // 当天不在股票池的标的：用当前一致预期与当前自填值做对照（与业绩/估值回退最新口径一致）
+                const hsnap = (historicalMode && i.histSnap && !i.histOutOfPool) ? i.histSnap : null;
                 const w = hsnap ? (hsnap.consensus ? hsnap.consensus[i.code] : null) : consensusData[i.code];
                 const snapMetaTxt = hsnap ? (hsnap.consensusMeta || '无历史快照') : (consensusMeta || '—');
                 const snapWindowTxt = hsnap ? (hsnap.consensusWindow || '') : consensusWindow;
@@ -3087,6 +3096,7 @@
                     : (dev ? dev.text : '自填缺失，不可比');
                 const lines = [
                     `偏离券商预期｜数据源 近半年券商研报均值　券商预期快照 ${snapMetaTxt}${snapWindowTxt ? '　窗口 ' + snapWindowTxt : ''}`,
+                    ...(i.histOutOfPool ? [`该股在所选日期（${historicalDateStr}）当天不在股票池，改用当前一致预期与当前自填值对照`] : []),
                     ...(hsnap ? [`历史快照：券商一致预期取自 ${hsnap.consensusAt ? fmtHistTime(hsnap.consensusAt) : '无记录'} 的提交，业绩与估值取自 ${fmtHistTime(hsnap.dataAt)} 的 data.json`] : []),
                     `自填口径 ${y}E（${manual ? '手动指定' : '自动判定'}）　偏离程度 ${lvShort}　${manual ? `算法判定 ${auto}E` : `年份判定 ${w.c}，按${w.jb || '净利'}`}`,
                     `口径：以券商一致预期该年度值为基准，看自填值比预期高或低多少。自填值取池内${hsnap ? '该日历史快照' : '当前录入，改动即时生效'}`
@@ -3186,7 +3196,7 @@
                         : (Number(v) > 0 ? '+' : '') + Number(v).toFixed(2) + '%';
                     const name = (kind === 'pe' ? 'PE' : 'PS') + (dir === 'down' ? ' 下行空间' : ' 上行空间');
                     const histLine = s.histOutOfPool
-                        ? '当天不在股票池，无历史值'
+                        ? `历史 ${historicalDateStr}（当天不在股票池，业绩/估值用当前最新录入）：${fmt(val)}`
                         : `历史 ${historicalDateStr}：${fmt(val)}`;
                     const title = `${name}\n${histLine}\n最新：${fmt(latest[dir])}`;
                     return `<td class="space-hist" title="${title}">${p(val)}</td>`;
@@ -3235,7 +3245,7 @@
                 '上行100%满分；赔率4倍满分；无上行空间计0。',
                 historicalMode
                     ? (stock.histOutOfPool
-                        ? `当前为历史截面：${historicalDateStr} 当天该股不在股票池历史快照中，没有当时的业绩预测与估值区间。`
+                        ? `当前为历史截面：${historicalDateStr} 当天该股不在股票池历史快照中，业绩预测与估值区间改用当前最新录入的数据（非当天数据）；价格与趋势按 ${historicalDateStr} 计算，置信系数按 ${historicalDateStr} 计算。`
                         : stock.histSnap
                             ? `当前为历史截面：价格/趋势按 ${historicalDateStr} 计算；业绩预测、估值区间取自 ${fmtHistTime(stock.histSnap.dataAt)} 保存的 data.json${stock.histSnap.consensusAt ? '（券商一致预期取自 ' + fmtHistTime(stock.histSnap.consensusAt) + ' 的快照）' : ''}；置信系数按 ${historicalDateStr} 计算。`
                             : `当前为历史截面：未取到 ${historicalDateStr} 当天的业绩/估值，仍使用当前最新预测与估值，结果不代表当天。`)
@@ -4005,9 +4015,9 @@
             const txt = valRangeTxt(lo, hi);
             const nm = k === 'pe' ? 'PE ' : 'PS ';
             if (i.histOutOfPool) {
-                const latest = latestRangeBrief(i.code, k);
-                return '<td class="val-plain" title="所选日期当天该股不在股票池历史快照中，没有当时的估值区间\n'
-                    + (latest ? '最新 ' + latest : '该股现在已不在股票池') + '">-</td>';
+                // 当天快照里没有这只：用当前最新录入的估值区间，不空着（只读）
+                return '<td class="val-plain" title="' + nm + txt + '　所选日期当天该股不在股票池历史快照中，'
+                    + '改用当前最新录入的估值区间（非当天数据，只读）">' + txt + '</td>';
             }
             if (historicalMode && i.histSnap) {
                 const latest = latestRangeBrief(i.code, k);
