@@ -6,7 +6,16 @@ const fs = require('node:fs');
 const path = require('node:path');
 const html = fs.readFileSync(path.join(__dirname, '../index.html'), 'utf8');
 const b64 = data => Buffer.from(JSON.stringify(data)).toString('base64');
-const yahooChart = { chart: { result: [{ indicators: { quote: [{ close: Array.from({ length: 20 }, (_, i) => i + 1) }] } }] } };
+// 20 根日线止于 2026-08-01（Asia/Shanghai），原始收盘 1..20；复权收盘 = 原始 × 0.9（模拟区间内有过除息/送转）
+const histTs = Array.from({ length: 20 }, (_, i) => Date.UTC(2026, 6, 13 + i, 2, 30) / 1000);
+const yahooChart = { chart: { result: [{
+    meta: { exchangeTimezoneName: 'Asia/Shanghai' },
+    timestamp: histTs,
+    indicators: {
+        quote: [{ close: Array.from({ length: 20 }, (_, i) => i + 1) }],
+        adjclose: [{ adjclose: Array.from({ length: 20 }, (_, i) => Math.round((i + 1) * 0.9 * 100) / 100) }],
+    },
+}] } };
 
 const todayStocks = [
     { code: '0.000001', name: '示例A', tags: '科技', profit: 10, lowPE: 10, highPE: 20, revenue: 20, lowPS: 2, highPS: 3, logs: [{ date: '2026/12/20 10:00:00', content: '净利：10' }] },
@@ -96,6 +105,7 @@ const currentConsensus = { updatedAt: '2026-12-21', window: { days: 180 }, items
             peDown: s.peRes.down, peUp: s.peRes.up, psUp: s.psRes.up,
             score: s.score.total, updatedAt: s.score.updatedAt, conf: s.score.confidence,
             out: s.histOutOfPool, hasSnap: !!s.histSnap,
+            intervalChange: s.intervalChange, intervalStart: s.intervalStart,
         })));
         assert.equal(hist.length, 3);
         const a = hist.find(s => s.code === '0.000001');
@@ -111,6 +121,9 @@ const currentConsensus = { updatedAt: '2026-12-21', window: { days: 180 }, items
         // valuation: PE total 38.33, PS 0 => avg 19.17; confidence 1 => 0.6*19.17 + 0.4*100 = 51.5
         assert.equal(a.score, 51.5);
         assert.equal(a.out, false);
+        // 区间涨跌幅走复权价：所选日复权收盘 20×0.9=18 → 最新价 20，收益 +11.11%（不是按原始收盘 20 算出的 0%）
+        assert.equal(a.intervalStart, 18);
+        assert.ok(Math.abs(a.intervalChange - (20 / 18 - 1) * 100) < 1e-6);
         const hk = hist.find(s => s.code === '116.00700');
         assert.equal(hk.effP, 100);
         assert.equal(hk.effPSrc, 'auto');
@@ -145,8 +158,16 @@ const currentConsensus = { updatedAt: '2026-12-21', window: { days: 180 }, items
         assert.match(await row.locator('.fill-cell').first().getAttribute('title'), /不在股票池历史快照中，改用取自当前最新录入（data\.json）（非当天数据，只读）/);
         assert.equal(await row.locator('.fill-cell[data-fillcode]').count(), 0);
 
-        // Hover titles show the latest value alongside the historical snapshot value.
+        // 区间涨跌幅列：显示复权口径的收益，悬停说明复权起点
         const rowA = page.locator('#result tbody tr', { hasText: '示例A' });
+        const icA = await rowA.locator('td.interval-change').first();
+        assert.equal((await icA.textContent()).trim(), '11.11%');
+        assert.match(await icA.getAttribute('title'), /复权口径：2026-08-01 复权收盘 18\.00 → 最新 20\.00/);
+        // 原始收盘价序列（旧缓存/接口缺 adjclose 时退回落）仍兼容
+        assert.equal(await page.evaluate(() => getIntervalChangePct([20], 20)), 0);
+        assert.equal(await page.evaluate(() => getIntervalChangePct({ closes: [20], adjAtSel: 18 }, 20).toFixed(4)), '11.1111');
+
+        // Hover titles show the latest value alongside the historical snapshot value.
         assert.match(await rowA.locator('.fill-cell').first().getAttribute('title'), /最新 10（较当时 \+100\.0%）/);
         assert.match(await rowA.locator('td.val-plain').first().getAttribute('title'), /最新 10~20/);
         const rowHK = page.locator('#result tbody tr', { hasText: '示例港股' });

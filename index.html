@@ -693,7 +693,7 @@
         // 历史截面模式相关状态
         let historicalMode = false;
         let historicalDateStr = null;
-        let historicalSeriesCache = {}; // key: `${code}_${dateStr}` -> 截止该日期的收盘价序列(数组,最后一项=该日收盘价) 或 null
+        let historicalSeriesCache = {}; // key: `${code}_${dateStr}` -> { closes: 截止该日的收盘价序列(最后一项=该日收盘价), adjAtSel: 该日复权收盘价(按最新价为基准) } 或 null
         let historicalSnapshot = null;  // 所选日期当天保存的业绩/估值快照（data.json + consensus.json）
         const historicalSnapshotCache = {}; // dateStr -> snapshot
         
@@ -2439,9 +2439,17 @@
             }
         }
 
-        // 拉取某支股票截止指定日期(或之前最近交易日)的一段收盘价序列
-        // 序列最后一项 = 该日(或之前最近交易日)的收盘价，可用于市值换算；
-        // 序列最后20项 = 以该日为基准的均线计算窗口，用于历史趋势箭头
+        // 兼容两种缓存形态：旧测试/旧缓存直接塞数组（原始收盘价序列），新版存 { closes, adjAtSel }
+        function histSeriesCloses(series) {
+            if (!series) return null;
+            if (Array.isArray(series)) return series;
+            return Array.isArray(series.closes) ? series.closes : null;
+        }
+
+        // 拉取某支股票截止指定日期(或之前最近交易日)的一段收盘价序列，并顺带取复权收盘价（adjclose）
+        // closes 最后一项 = 该日(或之前最近交易日)的收盘价，可用于市值换算；最后20项 = 均线计算窗口
+        // adjAtSel = 该日复权收盘价（Yahoo adjclose 以最新一根为基准，已把所选日期之后的现金分红/送转还原进去）
+        //   —— 区间涨跌幅用它算，才不会因为分红除息把收益率算低（2026-12-29 用户指出）
         async function fetchHistoricalSeriesForDate(secid, code, dateStr) {
             const cacheKey = code + '_' + dateStr;
             if (historicalSeriesCache[cacheKey] !== undefined) return historicalSeriesCache[cacheKey];
@@ -2450,18 +2458,41 @@
             const targetDate = new Date(dateStr + 'T00:00:00Z');
             // 往前留约45天缓冲，确保凑够20个交易日做均线（覆盖周末/节假日）
             const period1 = Math.floor(targetDate.getTime() / 1000) - 45 * 24 * 3600;
-            const period2 = Math.floor(targetDate.getTime() / 1000) + 1 * 24 * 3600;
-            const targetUrl = `https://query1.finance.yahoo.com/v8/finance/chart/${yahooSymbol}?period1=${period1}&period2=${period2}&interval=1d`;
+            // 往后拉到今天：所选日期那根 bar 的 adjclose（相对最新价基准的复权价）要靠后面的除权除息事件才算得出来
+            const period2 = Math.floor(Date.now() / 1000) + 3600;
+            const targetUrl = `https://query1.finance.yahoo.com/v8/finance/chart/${yahooSymbol}?period1=${period1}&period2=${period2}&interval=1d&events=div%2Csplits`;
             const proxyUrl = `https://stock-proxy.dlezywj.workers.dev/?${encodeURIComponent(targetUrl)}`;
             try {
                 const res = await fetch(proxyUrl);
                 if (!res.ok) { historicalSeriesCache[cacheKey] = null; return null; }
                 const json = await res.json();
                 const result = json?.chart?.result?.[0];
-                const closes = result?.indicators?.quote?.[0]?.close;
+                const quote = result?.indicators?.quote?.[0];
+                const closes = quote?.close;
                 if (!closes || !closes.length) { historicalSeriesCache[cacheKey] = null; return null; }
-                const filtered = closes.filter(p => p != null);
-                historicalSeriesCache[cacheKey] = filtered.length ? filtered : null;
+                const adj = result?.indicators?.adjclose?.[0]?.adjclose;
+                const ts = result?.timestamp;
+                const tz = result?.meta?.exchangeTimezoneName;
+                let dayOf = null;
+                if (Array.isArray(ts) && ts.length === closes.length && tz) {
+                    try {
+                        const fmt = new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' });
+                        dayOf = (t) => fmt.format(new Date(t * 1000));
+                    } catch (e) { dayOf = null; }
+                }
+                const rawCloses = [], adjCloses = [];
+                for (let i = 0; i < closes.length; i++) {
+                    const c = closes[i];
+                    if (c === null || c === undefined || !Number.isFinite(Number(c))) continue;
+                    // 没有时间戳（异常/测试数据）时全部当作所选日期前的窗口
+                    if (dayOf && dayOf(ts[i]) > dateStr) continue;
+                    const a = (adj && adj[i] !== null && adj[i] !== undefined && Number.isFinite(Number(adj[i])) && Number(adj[i]) > 0)
+                        ? Number(adj[i]) : Number(c);
+                    rawCloses.push(Number(c));
+                    adjCloses.push(a);
+                }
+                if (!rawCloses.length) { historicalSeriesCache[cacheKey] = null; return null; }
+                historicalSeriesCache[cacheKey] = { closes: rawCloses, adjAtSel: adjCloses[adjCloses.length - 1] };
                 return historicalSeriesCache[cacheKey];
             } catch (e) {
                 historicalSeriesCache[cacheKey] = null;
@@ -2471,22 +2502,26 @@
 
         // 从历史序列中取出"该日(或之前最近交易日)"的收盘价，用于市值换算
         function getHistSpotPrice(series) {
-            if (!series || !series.length) return null;
-            return series[series.length - 1];
+            const closes = histSeriesCloses(series);
+            if (!closes || !closes.length) return null;
+            return closes[closes.length - 1];
         }
 
         // 该日相对前一交易日的涨跌幅（基于历史序列，独立于实时数据）
         function getHistChangePct(series) {
-            if (!series || series.length < 2) return null;
-            const last = series[series.length - 1];
-            const prev = series[series.length - 2];
+            const closes = histSeriesCloses(series);
+            if (!closes || closes.length < 2) return null;
+            const last = closes[closes.length - 1];
+            const prev = closes[closes.length - 2];
             if (!prev || prev <= 0) return null;
             return ((last - prev) / prev * 100).toFixed(2);
         }
 
-        // Price change from the selected historical close to the latest available quote.
+        // 区间涨跌幅：所选日期复权收盘价 → 最新可用价（含现金分红、送转，等价于前复权区间收益）
+        // 没有复权价（旧缓存数组 / 接口缺 adjclose）时退回原始收盘价
         function getIntervalChangePct(series, latestPrice) {
-            const start = getHistSpotPrice(series);
+            const start = (series && !Array.isArray(series) && Number.isFinite(series.adjAtSel) && series.adjAtSel > 0)
+                ? series.adjAtSel : getHistSpotPrice(series);
             if (!Number.isFinite(start) || start <= 0 || !Number.isFinite(latestPrice) || latestPrice <= 0) return null;
             const change = (latestPrice / start - 1) * 100;
             return Number.isFinite(change) ? change : null;
@@ -2818,7 +2853,7 @@
                 }
                 
                 const trendState = historicalMode
-                    ? StockScore.trend(histSeries)
+                    ? StockScore.trend(histSeriesCloses(histSeries))
                     : StockScore.trend(historyCache[s.code], currentPrice);
                 const trend = renderTrendIcon(trendState);
                 let scoreNow;
@@ -2846,9 +2881,12 @@
                     }
                 }
                 const intervalChange = historicalMode ? getIntervalChangePct(histSeries, currentPrice) : null;
+                const intervalStart = (historicalMode && histSeries && !Array.isArray(histSeries) && Number.isFinite(histSeries.adjAtSel))
+                    ? histSeries.adjAtSel : null;
+                const intervalRawStart = historicalMode ? getHistSpotPrice(histSeries) : null;
                 const pre = preMarketCache[getSecid(s.code)];
                 return { ...s, profit: fund.profit, revenue: fund.revenue, lowPE: fund.lowPE, highPE: fund.highPE, lowPS: fund.lowPS, highPS: fund.highPS,
-                    cap: displayCap, chg: displayChg, valid: dataValid, capShares, capUnit: capUnit(s.code), peRes:pe, psRes:ps, latestPeRes, latestPsRes, trend, score, intervalChange, reportDateInfo: getReportDateInfo(s.code), eff,
+                    cap: displayCap, chg: displayChg, valid: dataValid, capShares, capUnit: capUnit(s.code), peRes:pe, psRes:ps, latestPeRes, latestPsRes, trend, score, intervalChange, intervalStart, intervalRawStart, priceNow: currentPrice, reportDateInfo: getReportDateInfo(s.code), eff,
                     histSnap, histOutOfPool,
                     prePct: (historicalMode || !pre || !Number.isFinite(pre.pct)) ? null : pre.pct };
             });
@@ -3008,7 +3046,7 @@
                 <th onclick="setSort('pre')" class="sortable ${show('pre')} ${sk('pre')}" style="width:62px" title="盘前（盘后）涨跌幅：盘前用「盘前价 ÷ 昨收」，盘后用「盘后价 ÷ 今收」，只算扩展时段这一段，不含正常交易时段的涨跌。只有美股有数据，非美股留空。数据源 CNBC 扩展时段实时报价，跟着「▶ 开启 / ⏸ 暂停」与「涨跌」列同拍刷新；成交清淡的票会隔几分钟才有新成交">盘前 ${getSortIcon('pre')}</th>
                 <th onclick="setSort('chg')" class="sortable ${sk('chg')}">涨跌 ${getSortIcon('chg')}</th>
                 <th onclick="setSort('score')" class="sortable ${sk('score')}" title="点击按得分排序">Score ${getSortIcon('score')}</th>
-                ${historicalMode ? `<th onclick="setSort('intervalChange')" class="sortable ${sk('intervalChange')}" title="${historicalDateStr}收盘至最新价；非交易日取此前最近交易日，不含现金分红">区间涨跌幅 ${getSortIcon('intervalChange')}</th>` : ''}
+                ${historicalMode ? `<th onclick="setSort('intervalChange')" class="sortable ${sk('intervalChange')}" title="${historicalDateStr}复权收盘至最新价（含分红送转，按复权价算）；非交易日取此前最近交易日">区间涨跌幅 ${getSortIcon('intervalChange')}</th>` : ''}
                 <th onclick="setSort('cap')" class="sortable ${show('cap')} ${sk('cap')}" title="市值 = 实时价 × 总股本。美股总股本每日取一次 CNBC 的 sharesout（与 Wind 同口径，能跟上增发；腾讯的美股股本快照会滞后）；A股、港股直接用行情源的总市值字段。单位是本币亿：A股 亿元、港股 亿港元、美股 亿美元，不折算汇率，因此跨市场比大小与排序无意义。">市值 ${getSortIcon('cap')}</th>
                 <th onclick="setSort('report_date')" class="sortable ${show('report')} ${sk('report_date')}">财报日 ${getSortIcon('report_date')}</th>
                 <th onclick="setSort('profit')" class="sortable ${sk('profit')}">净利 ${getSortIcon('profit')}</th><th>合理PE</th><th onclick="setSort('pe_down')" class="sortable ${sk('pe_down')}">下% ${icon('pe_down')}</th><th onclick="setSort('pe_up')" class="sortable ${sk('pe_up')}">上% ${icon('pe_up')}</th>
@@ -3210,7 +3248,7 @@
                     ${preCell(i)}
                     <td style="font-weight:bold;color:${parseFloat(i.chg)>=0?'#d32f2f':'#2e7d32'}">${i.chg==='-'?'-':i.chg+'%'}</td>
                     <td><button class="score-button" onclick="showScoreDetails(${rowIndex})" title="查看评分明细">${i.score.total === null ? '—' : i.score.total.toFixed(1)}</button></td>
-                    ${historicalMode ? `<td class="interval-change" style="font-weight:bold;color:${i.intervalChange === null ? '#888' : i.intervalChange >= 0 ? '#d32f2f' : '#2e7d32'}">${i.intervalChange === null ? '—' : (Math.round(i.intervalChange * 100) / 100).toFixed(2) + '%'}</td>` : ''}
+                    ${historicalMode ? `<td class="interval-change" title="${i.intervalChange === null ? '没有可用价格' : (i.intervalStart ? `复权口径：${historicalDateStr} 复权收盘 ${Number(i.intervalStart).toFixed(2)} → 最新 ${Number(i.priceNow).toFixed(2)}（已把分红送转还原进来）` : `${historicalDateStr} 收盘 ${Number(i.intervalRawStart).toFixed(2)}（未取到复权价，按原始收盘价算）`)}" style="font-weight:bold;color:${i.intervalChange === null ? '#888' : i.intervalChange >= 0 ? '#d32f2f' : '#2e7d32'}">${i.intervalChange === null ? '—' : (Math.round(i.intervalChange * 100) / 100).toFixed(2) + '%'}</td>` : ''}
                     <td class="${show('cap')}" style="font-family:monospace" title="${esc(capTip(i))}">${i.cap?i.cap.toFixed(2):'-'}</td>
                     <td class="${show('report')}">${formatReportDateCell(i.reportDateInfo)}</td>
                     ${fillCell(i,'p')}${valCell(i,'pe')}${spaceCell(i,'pe','down')}${spaceCell(i,'pe','up')}
