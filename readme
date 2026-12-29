@@ -84,11 +84,24 @@ sharesout（与 Wind、东财同口径），缓存到本机 stock_sys_shares，�
 单位是本币亿，不折算汇率：A股 亿元、港股 亿港元、美股 亿美元；因此跨市场比大小与排序没有意义，
 悬停单元格会标出币种、所用股本与股本来源。
 
+PE/PS 估值区间（自填 / 自动）
+每只股票的 PE、PS 区间各有一套「自填」和一套「自动」值，两套来源互相独立（PE 用自动、PS 用自填可以并存）。
+- 表格显示的是当前生效值；点区间单元格弹出菜单，可选「自填」或「自动」，再点同一格、点别处或按 Esc 收起。
+- 自动值由估值带脚本按近三年逐年 FW2 的 P10/P90 算出（峰谷相对周边偏离 25% 以上的极端段先剔除），只有 A 股有；
+  港美股及数据不足的标的（目标年度无预测、无一致预期等）菜单里「自动」置灰显示「暂无自动估值」，只能用自填。
+- 自动来源的格子右上角带圆点（红＝需人工看，黄＝提示，灰蓝＝正常），悬停和菜单下方给出理由；
+  自填格子素面不加点，同样可点。历史截面下区间只读，不弹菜单。
+- data.json 字段：lowPE/highPE/lowPS/highPS 是当前生效值，页面其它计算照旧读它；selfLowPE/selfHighPE/selfLowPS/selfHighPS 存自填值；
+  autoLowPE/autoHighPE/autoLowPS/autoHighPS 与 autoValAt 存自动值与最近重算日；valSrcPE/valSrcPS 记来源 self 或 auto。
+  切换来源、或在编辑面板保存时会更新这些字段，随「保存到 GitHub」同步；自动估值重算只改 auto* 字段和生效值，不改你的自填值。
+- 自动估值随每周一的一致预期刷新一起重算并在有变化时重新部署，每月 1 日再全量重算一次。
+
 浏览器回归检查（使用模拟数据和 API，不访问真实股票数据）
 安装 Chrome 和 playwright 后运行：node tests/watchlists.cjs
 可通过 PLAYWRIGHT_MODULE 指定已有 playwright 的模块路径。
 纯评分公式检查：node --test tests/score.cjs
 港股实时行情检查：node tests/hk-quotes.cjs
+估值区间自填/自动切换检查：node tests/val-source.cjs
 
 Score 策略回测
 首页顶部点击「策略回测」，进入 backtest.html；与股票池共用 GitHub 设置。
