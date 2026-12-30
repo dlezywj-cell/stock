@@ -1784,10 +1784,16 @@
             return validMarketQuote(quote) && Number.isFinite(quote.f3) ? quote : null;
         }
 
+        // 腾讯批量报价。港股必须加 r_ 前缀：qt.gtimg.cn 的 hkXXXXX 是延迟约 15 分钟的行情，
+        // r_hkXXXXX 才是实时（2026-12-30 09:33 实测 hk00700 停在 09:18、r_hk00700 是 09:33:38）。
+        // 字段下标与 A 股/美股一致（3 现价、30 时间、32 涨跌幅、45 总市值亿）。
         function fetchTencentBatch(batch) {
             return new Promise(resolve => {
                 const script = document.createElement('script');
-                const symbols = batch.map(getTencentSymbol);
+                const symbols = batch.map(stock => {
+                    const sym = getTencentSymbol(stock);
+                    return sym.startsWith('hk') ? 'r_' + sym : sym;
+                });
                 // Clear previous globals so a missing symbol cannot masquerade as a new quote.
                 const keys = symbols.map(symbol => ('v_' + symbol).split('.'));
                 const read = parts => parts.reduce((obj, key) => obj?.[key], window);
@@ -1814,10 +1820,40 @@
             });
         }
 
-        // 腾讯实时港股快照。腾讯免费行情 qt.gtimg.cn 的港股延迟约 15 分钟
-        // （2026-12-29 09:39 实测 qt.gtimg.cn 的港股时间还停在 09:15，而这个接口的 qt 已是 09:39:05），
-        // A 股/美股直接走 qt.gtimg.cn 即可。这个接口一次只接受单只代码，所以每只单独用 _var 做 JSONP；
-        // qt 数组与 qt.gtimg.cn 同一套下标（3 现价、30 时间、32 涨跌幅、45 总市值亿），复用 parseTencentQuote。
+        // 普通（不带 r_ 前缀）腾讯批量报价：只在港股 r_hk 与 proxy.finance 都取不到时兜底用，港股这种口径延迟约 15 分钟
+        function fetchTencentBatchPlain(batch) {
+            return new Promise(resolve => {
+                const script = document.createElement('script');
+                const symbols = batch.map(getTencentSymbol);
+                const keys = symbols.map(symbol => ('v_' + symbol).split('.'));
+                const read = parts => parts.reduce((obj, key) => obj?.[key], window);
+                keys.forEach(parts => {
+                    let obj = window;
+                    parts.slice(0, -1).forEach(key => { obj = obj[key] = {}; });
+                    delete obj[parts[parts.length - 1]];
+                });
+                const cleanup = () => { clearTimeout(timer); script.remove(); };
+                const timer = setTimeout(() => { cleanup(); resolve(new Map()); }, 5000);
+                script.onload = () => {
+                    const quotes = new Map();
+                    batch.forEach((stock, index) => {
+                        const quote = parseTencentQuote(read(keys[index]), stock);
+                        if (quote) quotes.set(getSecid(stock.code), quote);
+                    });
+                    cleanup(); resolve(quotes);
+                };
+                script.onerror = () => { cleanup(); resolve(new Map()); };
+                script.charset = 'gbk';
+                script.referrerPolicy = 'no-referrer';
+                script.src = 'https://qt.gtimg.cn/q=' + symbols.map(encodeURIComponent).join(',') + '&_=' + Date.now();
+                document.head.appendChild(script);
+            });
+        }
+
+        // 腾讯港股实时快照（逐只 JSONP）。2026-12-29 起港股主通道是 qt.gtimg.cn 的 r_hk 前缀（见 fetchTencentBatch）；
+        // 这个接口（proxy.finance.qq.com 的 ifzqgtimg 分时查询）作兜底：个别港股 r_hk 取不到时逐只补。
+        // 注意别再用 web.ifzq.gtimg.cn/appstock/app/minute/query——2026-12-30 实测已被腾讯 WAF 拦成 501。
+        // 返回体里 data[code].qt[code] 与 qt.gtimg.cn 同一套下标（3 现价、30 时间、32 涨跌幅、45 总市值亿），复用 parseTencentQuote。
         let hkRealtimeSeq = 0;
         function fetchTencentHkRealtime(stock) {
             return new Promise(resolve => {
@@ -1834,7 +1870,7 @@
                 };
                 script.onerror = () => { cleanup(); resolve(null); };
                 script.referrerPolicy = 'no-referrer';
-                script.src = 'https://web.ifzq.gtimg.cn/appstock/app/minute/query?code=' + encodeURIComponent(symbol) + '&_var=' + varName + '&_=' + Date.now();
+                script.src = 'https://proxy.finance.qq.com/ifzqgtimg/appstock/app/minute/query?code=' + encodeURIComponent(symbol) + '&_var=' + varName + '&_=' + Date.now();
                 document.head.appendChild(script);
             });
         }
@@ -1876,35 +1912,37 @@
                     setQuoteStatus(`行情刷新中（${fresh.size}/${snapshot.length}）`);
                     updateTable(true);
                 };
-                // A 股、美股走腾讯 qt.gtimg.cn（实时）；港股走腾讯 ifzq 实时快照——
-                // 前者港股延迟约 15 分钟，直接当最新价会让港股的涨跌幅、市值、估值空间整体慢 15 分钟（腾讯控股最明显）。
+                // 全部市场统一走腾讯 qt.gtimg.cn 批量（实时）：港股在 fetchTencentBatch 里自动加 r_hk 前缀。
+                // 普通 hk 前缀延迟约 15 分钟，不能直接当最新价，否则港股涨跌幅、市值、估值空间整体慢 15 分钟。
                 const isHkStock = (stock) => getSecid(stock.code).startsWith('116.');
                 const hkStocks = snapshot.filter(isHkStock);
-                const otherStocks = snapshot.filter(s => !isHkStock(s));
                 // Small batches, at most three concurrent requests; refresh never overlaps itself.
                 let next = 0;
-                await Promise.all(Array.from({length: Math.min(3, Math.ceil(otherStocks.length / 40))}, async () => {
-                    while (next < otherStocks.length) {
-                        const batch = otherStocks.slice(next, next += 40);
+                await Promise.all(Array.from({length: Math.min(3, Math.ceil(snapshot.length / 40))}, async () => {
+                    while (next < snapshot.length) {
+                        const batch = snapshot.slice(next, next += 40);
                         accept(await fetchTencentBatch(batch));
                     }
                 }));
-                // 港股：逐只走 ifzq 实时快照，最多 4 并发
-                let hkNext = 0;
-                await Promise.all(Array.from({length: Math.min(4, hkStocks.length)}, async () => {
-                    while (hkNext < hkStocks.length) {
-                        const stock = hkStocks[hkNext++];
-                        const quote = await fetchTencentHkRealtime(stock);
-                        if (quote) accept(new Map([[getSecid(stock.code), quote]]));
-                    }
-                }));
-                // 港股：ifzq 没取到（停牌、代码不被支持、网络异常）再退回腾讯 qt.gtimg.cn，滞后也比空着强
+                // 港股兜底一：r_hk 没取到（个别代码/限流）→ 腾讯 proxy.finance 分时快照（实时，逐只 JSONP，4 并发）
                 const hkMissing = hkStocks.filter(stock => !fresh.has(getSecid(stock.code)));
-                for (let i = 0; i < hkMissing.length; i += 40) {
-                    accept(await fetchTencentBatch(hkMissing.slice(i, i + 40)));
+                if (hkMissing.length) {
+                    let hkNext = 0;
+                    await Promise.all(Array.from({length: Math.min(4, hkMissing.length)}, async () => {
+                        while (hkNext < hkMissing.length) {
+                            const stock = hkMissing[hkNext++];
+                            const quote = await fetchTencentHkRealtime(stock);
+                            if (quote) accept(new Map([[getSecid(stock.code), quote]]));
+                        }
+                    }));
+                }
+                // 港股兜底二：还没取到（停牌、代码不被支持、网络异常）→ 普通 hk 前缀 qt（延迟约 15 分钟，滞后也比空着强）
+                const hkStill = hkStocks.filter(stock => !fresh.has(getSecid(stock.code)));
+                for (let i = 0; i < hkStill.length; i += 40) {
+                    accept(await fetchTencentBatchPlain(hkStill.slice(i, i + 40)));
                 }
                 // 检查本轮结果，只补本轮没取到的（A 股/美股腾讯失败 → 东财补）
-                const missing = otherStocks.filter(stock => !fresh.has(getSecid(stock.code)));
+                const missing = snapshot.filter(stock => !isHkStock(stock) && !fresh.has(getSecid(stock.code)));
                 let fallbackNext = 0;
                 await Promise.all(Array.from({length: Math.min(3, Math.ceil(missing.length / 50))}, async () => {
                   while (fallbackNext < missing.length) {

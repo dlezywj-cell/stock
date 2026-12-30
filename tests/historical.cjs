@@ -63,6 +63,16 @@ const currentConsensus = { updatedAt: '2026-12-21', window: { days: 180 }, items
                 const data = { code: 0, data: { [symbol]: { qt: { [symbol]: f } } } };
                 return route.fulfill({ contentType: 'application/javascript', body: `window[${JSON.stringify(varName)}]=${JSON.stringify(data)};` });
             }
+            if (u.includes('qt.gtimg.cn')) {
+                // 港股实时通道走 r_hk 前缀；A股/美股走普通前缀
+                const f = new Array(50).fill(''); f[3] = '20'; f[30] = '2026/12/29 10:00:00'; f[32] = '1'; f[45] = '100';
+                const row = JSON.stringify(f.join('~'));
+                const js = [];
+                if (u.includes('sz000001')) js.push(`window.v_sz000001=${row};`);
+                if (u.includes('r_hk00700')) js.push(`window.v_r_hk00700=${row};`);
+                if (u.includes('usTEST')) js.push(`window.v_usTEST=${row};`);
+                return route.fulfill({ contentType: 'application/javascript', body: js.join('\n') });
+            }
             if (u.includes('ulist.np')) {
                 const quotes = ['000001', '00700', 'TEST'].map(f12 => ({ f12, f2: 20, f20: 1e10, f3: 1 }));
                 const data = { data: { diff: quotes } };
